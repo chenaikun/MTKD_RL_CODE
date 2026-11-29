@@ -162,6 +162,42 @@ ShuffleV2_best.pth.tar
 
 smoke test 只用于验证流程，不用于正式结果。
 
+## 已完成：正式 AVER（240 epochs，seed 0）
+
+训练盘结束时间约为 2026-11-23 21:41，最终结果：
+
+```text
+Student: ShuffleV2
+Teachers: RegNetY_400MF / RegNetX_400MF / resnet32x4 / wrn_28_4
+Epochs: 240
+Seed: 0
+Last-epoch Top-1: 78.09%
+Last-epoch Top-5: 95.00%
+Best-checkpoint Top-1: 78.38%
+Best-checkpoint Top-5: 95.08%
+Last checkpoint human epoch: 240
+Best checkpoint human epoch: 210
+```
+
+最佳 checkpoint：
+
+```text
+/root/autodl-tmp/mtkd/checkpoints/student_avg_full/
+ShuffleV2_cifar100_rl_avg_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_4
+23-11-2026_18-31-48/ShuffleV2_best.pth.tar
+```
+
+论文 AVER(KD+FitNet) 参考值为 `76.83% ± 0.34%`。本次结果高约 1.55 个百分点，高于论文公开的标准差，因此暂时标记为“待核验的复现结果”，不要直接当作同协议 SOTA。
+
+last 模型为 78.09%，best 模型为 78.38%，两者相差约 0.29%。最佳模型出现在 human epoch 210，说明存在一定的每轮 test 选模型效应，但 0.29 的差值不足以单独解释与论文相差约 1.55 的问题。后续应优先在完全相同的本地数据与代码协议下比较 AVER 和原始 MTKD-RL 的性能差，而不是只比较论文绝对值。
+
+需要核验：
+
+- 最佳 checkpoint 所在 epoch；
+- last checkpoint 与 best checkpoint 的真实精度差异；
+- `train_student_avg.py` 每轮使用 CIFAR-100 test 集选最优模型造成的模型选择泄漏；
+- 后续改进实验是否应改用训练集内验证集，并只在最终实验测试一次 test。
+
 ## 当前进度
 
 截至本文档更新时间，已经确认：
@@ -170,42 +206,34 @@ smoke test 只用于验证流程，不用于正式结果。
 - 四个教师 checkpoint 正常；
 - `setting.py` 教师路径全部正确；
 - 1 epoch AVER 流程正常；
-- 4090D 上约 42 秒/epoch。
+- 4090D 上约 42～46 秒/epoch；
+- 正式 AVER 240 epochs、seed 0 已完成，last Top-1 为 78.09%，best Top-1 为 78.38%。
 
-尚未确认正式 240 epoch AVER 已完成。下一步是运行正式 AVER，而不是直接改算法。
+正式 AVER 已完成，但结果与论文差异较大，需要先核验再进入原始 MTKD-RL。
 
-## 下一步：正式 AVER
+## 已完成实验的复核命令
+
+查看最佳 checkpoint 的保存 epoch：
 
 ```bash
-screen -S avg-full
-
 cd /root/autodl-tmp/mtkd/MTKD-RL
 
-python train_student_avg.py \
-  --data /root/autodl-tmp/mtkd/data \
-  --arch ShuffleV2 \
-  --checkpoint-dir /root/autodl-tmp/mtkd/checkpoints/student_avg_full \
-  --teacher-name-list RegNetY_400MF RegNetX_400MF resnet32x4 wrn_28_4 \
-  --batch-size 64 \
-  --epochs 240 \
-  --trial avg_seed0 \
-  --seed 0 \
-  --dist-backend nccl \
-  --world-size 1 \
-  --rank 0
+python - <<'PY'
+import glob
+import torch
+
+root = "/root/autodl-tmp/mtkd/checkpoints/student_avg_full"
+for path in sorted(glob.glob(root + "/**/ShuffleV2*.pth.tar", recursive=True)):
+    state = torch.load(path, map_location="cpu")
+    print(path)
+    print("  epoch:", state.get("epoch"))
+    print("  saved acc:", state.get("acc"))
+PY
 ```
 
-预计 2.5～3 小时。
+独立重新测试 best 和 last checkpoint 的脚本见后续对话。训练脚本末尾已经自动重载 `ShuffleV2_best.pth.tar` 并报告过一次测试结果。
 
-论文参考：
-
-```text
-ShuffleV2 + AVER(KD+FitNet): 76.83% ± 0.34%
-```
-
-如果 AVER 达到约 76%～77.5%，再进行原始 MTKD-RL。如果显著低于 76%，先排查学生训练和特征蒸馏。
-
-## 后续：原始 MTKD-RL
+## 下一步：原始 MTKD-RL
 
 先跑 1 epoch smoke test，不改当前代码：
 
