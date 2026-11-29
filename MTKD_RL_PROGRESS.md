@@ -1,6 +1,6 @@
 # MTKD-RL 项目进度与跨设备交接
 
-更新时间：2026-11-23（Asia/Shanghai）
+更新时间：2026-11-29（Asia/Shanghai）
 
 ## 给新对话的说明
 
@@ -198,6 +198,82 @@ last 模型为 78.09%，best 模型为 78.38%，两者相差约 0.29%。最佳�
 - `train_student_avg.py` 每轮使用 CIFAR-100 test 集选最优模型造成的模型选择泄漏；
 - 后续改进实验是否应改用训练集内验证集，并只在最终实验测试一次 test。
 
+## 已完成：原始 MTKD-RL（240 epochs，seed 0）
+
+本次结果依据用户提供的 AutoDL 终端输出、checkpoint 元数据和训练日志记录。正式训练已完成，并已自动重载最佳模型复测；结束时间（日志时间）为 **2026-11-29 21:41:20**。
+
+运行配置：
+
+```text
+Script: train_student_rl.py
+Student: ShuffleV2
+Teachers: RegNetY_400MF / RegNetX_400MF / resnet32x4 / wrn_28_4
+Dynamic: True (--dynamic)
+Batch size: 64
+Epochs: 240
+Seed: 0
+Trial: rl_seed0
+Dist backend: nccl
+World size: 1
+Rank: 0
+```
+
+实验目录（目录名末尾直接拼接运行时间，无额外分隔符）：
+
+```text
+/root/autodl-tmp/mtkd/checkpoints/student_rl_full/ShuffleV2_cifar100_rl_rl_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_429-11-2026_18-19-07
+```
+
+该目录中的文件：
+
+```text
+ShuffleV2.pth.tar
+ShuffleV2_best.pth.tar
+ShuffleV2_cifar100_rl_rl_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_429-11-2026_18-19-07.txt
+```
+
+最终结果：
+
+```text
+Last-epoch Top-1: 77.81%
+Last-epoch Test CLS Loss: 1.00155
+Best-checkpoint Top-1 (reloaded and evaluated): 78.08%
+Best-checkpoint Test CLS Loss (reloaded and evaluated): 0.99447
+Last completed human epoch: 240 (log epoch: 239)
+Best checkpoint human epoch: 194 (previously read checkpoint epoch: 193)
+Final-epoch agent Loss: 0.947011
+Final-epoch Duration (training portion): 47.507 seconds
+```
+
+最后一轮和最佳模型的最终 Top-5 尚未提供，待补录。此前第 235 轮的 Top-1 77.96%、Top-5 94.66% 仅为中间结果，不作为完整 240 轮的 last 指标。
+
+完成依据：
+
+```text
+2026-11-29,21:41:18 | INFO | Test epoch:239  Test_loss_cls:1.00155
+Test top-1 accuracy: 77.81
+2026-11-29,21:41:18 | INFO | Evaluate the best model:
+2026-11-29,21:41:20 | INFO | Test epoch:239  Test_loss_cls:0.99447
+Test top-1 accuracy: 78.08
+2026-11-29,21:41:20 | INFO | Test top-1 best_accuracy: 78.08
+```
+
+这里两次 `Test epoch:239` 分别是最后一轮测试和重载最佳模型后的测试，不代表最佳模型出现在第 240 轮。最佳 epoch 193 来自此前读取的最佳 checkpoint 元数据；最终 best 精度与此前一致，后续可再次读取最终 checkpoint 确认该元数据。
+
+### 与 AVER 的同配置 seed 0 结果对比
+
+| 指标 | AVER | 原始 MTKD-RL | RL - AVER |
+|---|---:|---:|---:|
+| Last Top-1 | 78.09% | 77.81% | -0.28 个百分点 |
+| Best Top-1 | 78.38% | 78.08% | -0.30 个百分点 |
+| Best human epoch | 210 | 194 | — |
+
+本次原始代码 RL 在 seed 0 下没有超过本地 AVER 基线。论文 MTKD-RL 参考值为 `78.39% ± 0.14%`，本次 best 低 0.31 个百分点；但本地 AVER 本身高于论文参考值，因此后续优先比较相同本地协议下的方法差异。当前两种方法各只有一个 seed，尚不能据此判断多次运行的平均效果或统计显著性。
+
+末期抽样日志中的四教师权重接近 `[0.25, 0.25, 0.25, 0.25]`，并有有限数值的 agent loss。该现象值得进一步检查，但不能仅凭少量日志认定整个训练期间策略始终等权、reward 正常或 agent 已有效学习。
+
+本次暂按“原始代码 RL 基线”归档；远端是否存在算法修改、代码与论文公式的差异，仍需结合 Git diff 和实际源码确认。尚未确认已完成 checkpoint、日志和代码备份。
+
 ## 当前进度
 
 截至本文档更新时间，已经确认：
@@ -206,10 +282,12 @@ last 模型为 78.09%，best 模型为 78.38%，两者相差约 0.29%。最佳�
 - 四个教师 checkpoint 正常；
 - `setting.py` 教师路径全部正确；
 - 1 epoch AVER 流程正常；
-- 4090D 上约 42～46 秒/epoch；
-- 正式 AVER 240 epochs、seed 0 已完成，last Top-1 为 78.09%，best Top-1 为 78.38%。
+- 4090D 上 AVER 约 42～46 秒/epoch，RL 末期训练部分约 47～48 秒/epoch（另有 agent 更新和测试时间）；
+- 正式 AVER 240 epochs、seed 0 已完成，last Top-1 为 78.09%，best Top-1 为 78.38%；
+- 原始 MTKD-RL 240 epochs、seed 0 已完成，last Top-1 为 77.81%，best Top-1 为 78.08%，最佳模型已重载复测；
+- 该 seed 下 RL 的 best 和 last 分别比 AVER 低 0.30、0.28 个百分点。
 
-正式 AVER 已完成，但结果与论文差异较大，需要先核验再进入原始 MTKD-RL。
+下一步先保存当前基线和代码版本，核对远端 agent/reward 实现及两种方法的训练协议，再安排独立版本修复、小规模正确性测试和相同 seeds 的重复实验。无需重跑已完成的教师和这两项 seed 0 实验。
 
 ## 已完成实验的复核命令
 
@@ -233,9 +311,11 @@ PY
 
 独立重新测试 best 和 last checkpoint 的脚本见后续对话。训练脚本末尾已经自动重载 `ShuffleV2_best.pth.tar` 并报告过一次测试结果。
 
-## 下一步：原始 MTKD-RL
+## 原始 MTKD-RL 运行命令（留档，正式 seed 0 已完成）
 
-先跑 1 epoch smoke test，不改当前代码：
+以下命令保留用于记录配置，不是当前待执行任务。正式 240 epochs、seed 0 已完成；RL 1 epoch smoke test 是否单独执行过，当前记录尚未确认。
+
+原计划的 1 epoch smoke test 命令：
 
 ```bash
 screen -S rl-smoke
@@ -265,7 +345,7 @@ python train_student_rl.py \
 - agent 在 epoch 末正常更新；
 - 显存没有持续增长。
 
-然后再跑 240 epochs、seed 0：
+本次正式 240 epochs、seed 0 使用的命令（已完成）：
 
 ```bash
 python train_student_rl.py \
@@ -289,9 +369,31 @@ python train_student_rl.py \
 ShuffleV2 + MTKD-RL: 78.39% ± 0.14%
 ```
 
+## 下一步：基线归档与实现核验
+
+1. 备份 AVER 和 RL 的 best、last checkpoint、日志、启动参数及当前代码版本。
+2. 读取最终 RL checkpoint，确认 last 保存 epoch 为 239、best 保存 epoch；补录最终 Top-5。
+3. 检查远端 Git 状态和 diff，确认本次训练代码；核对下列 reward、归一化、agent 更新及首轮损失尺度问题，同时核对 AVER/RL 的其他训练设置。
+4. 统计整个训练过程中的教师权重变化及 reward，判断末期接近等权的原因，避免仅凭抽样日志下结论。
+5. 在保留原始基线的前提下，于独立版本修复并做 toy test 和短程训练，再开展正式改进实验。
+6. 后续为 AVER、原始 RL 及改进方法使用匹配的 seeds（如补 seed 1、2），报告均值和标准差；比较时统一模型选择与评估协议。
+
+远端只读核验命令（输出尚未回传）：
+
+```bash
+cd /root/autodl-tmp/mtkd/MTKD-RL
+
+git status --short
+git diff -- train_loops.py train_student_rl.py train_student_avg.py setting.py
+
+grep -n -C 4 -E \
+  'normalized_reward|binary_cross_entropy|action_label|def train_agent|agent_step' \
+  train_loops.py train_student_rl.py
+```
+
 ## 当前代码中需要核对的实现问题
 
-这些问题已经根据论文公式和代码检查得出。先复现原始代码，之后再修改；不要在没有保存原始版本的情况下直接覆盖。
+以下为此前根据论文公式和代码检查记录的问题；本次 seed 0 正式 RL 已完成，仍需核对远端实际训练版本是否保留这些实现。修改前先保存原始版本，避免覆盖已完成实验的基线代码。
 
 ### 1. reward 与论文定义不一致
 
@@ -545,8 +647,8 @@ df -h
 
 新对话继续时请先检查以下事实：
 
-1. 是否已经完成正式 AVER；
-2. 是否已经运行原始 MTKD-RL；
+1. 正式 AVER 240 epochs、seed 0 已完成（best 78.38%，last 78.09%）；
+2. 原始 MTKD-RL 240 epochs、seed 0 已完成（best 78.08%，last 77.81%），不要重复启动；
 3. 当前 `setting.py` 是否仍指向四个 official 教师；
 4. 是否已经对 `train_loops.py` 做修改；
 5. 若已修改，先找到原始备份或 Git diff；
