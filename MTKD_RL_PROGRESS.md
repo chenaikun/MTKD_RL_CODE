@@ -1,6 +1,6 @@
 # MTKD-RL 项目进度与跨设备交接
 
-更新时间：2026-11-29（Asia/Shanghai）
+更新时间：2026-11-30（Asia/Shanghai）
 
 ## 给新对话的说明
 
@@ -12,6 +12,149 @@
 4. 后续研究课题是“强化学习引导的多模态集合智能体知识蒸馏”，面向轨行区/交通复杂场景目标检测。
 
 SSH 密码没有写入本文档，请从私有渠道获取，不要把密码提交到 Git。
+
+## 2026-11-30 今日进展与核心结论
+
+### 1. 原始 MTKD-RL seed 0 已完成
+
+原始代码、`--dynamic`、240 epochs、seed 0 已完成：
+
+```text
+AVER best Top-1:      78.38%
+MTKD-RL best Top-1:   78.08%
+MTKD-RL - AVER:       -0.30 个百分点
+
+AVER last Top-1:      78.09%
+MTKD-RL last Top-1:   77.81%
+MTKD-RL - AVER:       -0.28 个百分点
+
+AVER best epoch:      210
+MTKD-RL best epoch:   194
+```
+
+论文 MTKD-RL 参考值为 `78.39% ± 0.14%`。本次 RL best 为 78.08%，低约 0.31 个百分点；但本地 AVER 本身比论文 AVER 高约 1.55 个百分点。因此当前最重要的比较是同一代码、数据、硬件和协议下的 RL − AVER，而不是只看 RL 与论文绝对值的差。
+
+当前 seed 0 的结论：
+
+```text
+原始代码 RL 没有超过本地 AVER。
+当前结果只能称为“官方原始代码运行结果”，
+不能称为“对论文 RL 语义的可靠复现”。
+```
+
+### 2. 为什么当前 RL 很像 AVER
+
+`PolicyTrans` 的输出经过 softmax，因此每个样本的四教师权重和为 1：
+
+```text
+[w1, w2, w3, w4], sum(w) = 1
+```
+
+但 `train_agent()` 当前使用：
+
+```python
+action_label = torch.ones_like(agent_pred[0])
+binary_cross_entropy(agent_pred, action_label, weight=reward)
+```
+
+对 softmax 输出使用全 1 标签时，理论最优解就是均匀分布：
+
+```text
+[0.25, 0.25, 0.25, 0.25]
+```
+
+末期日志也确实观测到接近均匀的四教师权重。这个实现更容易学习“平均使用教师”，而不是“奖励表现更好的教师”。
+
+因此当前 `78.08%` 与 AVER `78.38%` 接近、甚至略低，与代码实现问题是一致的。
+
+### 3. 已定位的主要实现问题
+
+1. reward 不是按教师分别计算，当前把多个教师的加权 KL/feature loss 混成一个样本 reward；
+2. 负 advantage 被 `clamp(min=0)` 截断；
+3. agent 使用全 1 标签和 BCE，实际动作没有进入策略梯度目标；
+4. 第一 epoch 的四教师权重全为 1，而 AVER 对教师损失做 `/M`，首轮损失尺度可能相差约 4 倍；
+5. 默认 `agent_step=1000`，而一个 epoch 约 782 batch，因此 agent 实际只在 epoch 末更新；
+6. `--ce-weight` 和 `--kd-weight` 已声明但没有进入损失；
+7. `get_actions()` 没有在主训练路径中调用；
+8. checkpoint 没有保存 agent、agent optimizer 和 feat_trans，不能完整续训 RL。
+
+### 4. 当前建议
+
+不要再继续盲目运行更多 seeds。下一阶段应：
+
+1. 冻结并备份当前 AVER 和 RL 的 checkpoint、日志、启动参数、代码 diff；
+2. 对 `train_agent()` 做 toy test：高 reward 教师权重必须上升，低 reward 教师权重必须下降；
+3. 在独立代码版本中修复 reward、负 advantage、首轮尺度和 agent 更新；
+4. 先跑 1 epoch 和 20～40 epoch 短程验证；
+5. 确认权重不再趋向均匀后，再决定是否投入 240 epochs 和 3 seeds。
+
+### 5. 已生成源码副本和代码文档
+
+本地已生成独立副本，原 `MTKD-RL` 未修改：
+
+```text
+D:\code\MTKD_RL_CODE\MTKD_RL_CODE\MTKD-RL-annotated
+```
+
+副本包含：
+
+```text
+26 个源代码/配置文件
+24 个 Python 文件
+4183 行 Python 代码
+```
+
+副本源码与原项目逐文件校验一致，排除了 `.git`、`__pycache__`、`.vscode` 和 `.DS_Store`。
+
+代码文档：
+
+```text
+MTKD-RL-annotated/START_HERE.md
+MTKD-RL-annotated/01_CODE_MAP.md
+MTKD-RL-annotated/02_CORE_LINE_BY_LINE.md
+MTKD-RL-annotated/03_MODELS.md
+MTKD-RL-annotated/04_DATA_LOSS_AND_UTILS.md
+MTKD-RL-annotated/05_RUNBOOK_AND_PITFALLS.md
+```
+
+### 6. 推荐的代码阅读顺序
+
+不需要先通读约 4000 行源码。先理解以下核心约 1000 行：
+
+1. `train_student_rl.py`：教师加载、agent/TransFeat 构造、主训练入口；
+2. `train_loops.get_agent_state()`：state 的五部分；
+3. `train_loops.train()`：学生加权蒸馏和 episode history；
+4. `train_loops.train_agent()`：agent 更新；
+5. `models/policy.py`：两个 softmax head 和 dynamic 融合；
+6. `train_loops.train_avg()`：AVER 对照；
+7. `utils.DistillKL()`、特征损失和 `TransFeat`；
+8. 任选一个 backbone，只理解统一接口。
+
+暂时跳过高重复的 backbone 层构造和未被主入口调用的历史代码。
+
+### 7. 核心数据流
+
+```text
+CIFAR image [B,3,32,32]
+    ├─> teacher m
+    │     ├─> logits [B,100]
+    │     ├─> teacher_embeddings[-1] [B,D_m]
+    │     └─> teacher_features[-2] [B,C_m,H_m,W_m]
+    └─> student
+          ├─> logits [B,100]
+          └─> features[-2] -> TransFeat -> M 个学生特征图
+
+每个教师 state:
+[cosine, student-teacher KL, teacher CE, teacher embedding, teacher logits]
+
+PolicyTrans:
+logits_weights [B,M]
+feature_weights [B,M]
+
+学生损失:
+CE + Σ_m w_logit[m] * KL(student, teacher_m)
+   + feat_weight * Σ_m w_feature[m] * FeatureLoss(student, teacher_m)
+```
 
 ## 本地与远端环境
 
@@ -672,7 +815,9 @@ df -h
 3. 当前 `setting.py` 是否仍指向四个 official 教师；
 4. 是否已经对 `train_loops.py` 做修改；
 5. 若已修改，先找到原始备份或 Git diff；
-6. 不要重复训练已经确认正常的四个教师。
+6. 不要重复训练已经确认正常的四个教师；
+7. 当前 RL 未超过 AVER，先不要继续跑新的 seeds，优先做实现审计和 toy test；
+8. 阅读源码副本时先从 `MTKD-RL-annotated/START_HERE.md` 开始。
 
 推荐检查命令：
 
