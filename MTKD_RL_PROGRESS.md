@@ -156,6 +156,65 @@ CE + Σ_m w_logit[m] * KL(student, teacher_m)
    + feat_weight * Σ_m w_feature[m] * FeatureLoss(student, teacher_m)
 ```
 
+## 已创建：MTKD-RL-paper（按论文公式的独立版本）
+
+已从原 `MTKD-RL` 复制出新目录：
+
+```text
+D:\code\MTKD_RL_CODE\MTKD_RL_CODE\MTKD-RL-paper
+```
+
+该副本只修改 RL 实现，原教师加载和训练入口不变。核心修改：
+
+```text
+reward：每个教师一个 reward [B,M]，符合论文式 (6)
+归一化：教师间 minmax 减均值，符合论文式 (8)，不再 batch 标准化和截断
+agent 更新：reward 加权策略输出梯度，符合论文式 (7)，不再全 1 BCE
+首轮权重：1/M，与 AVER 一致
+学生损失：ce_weight/kd_weight/feat_weight 实际生效
+checkpoint：新增 agent、agent_optimizer、feat_trans
+```
+
+新增文件：
+
+```text
+MTKD-RL-paper/PAPER_CHANGES.md
+MTKD-RL-paper/tests/test_agent_update.py
+```
+
+本地单元测试：
+
+```text
+all paper RL unit tests passed
+```
+
+测试确认：
+
+```text
+归一化保持教师 reward 顺序；
+负 advantage 被保留；
+高 reward 教师权重上升；
+低 reward 教师权重下降；
+首轮 1/M 权重和为 1。
+```
+
+远端建议运行顺序：
+
+1. 上传 `MTKD-RL-paper` 到 `/root/autodl-tmp/mtkd/`；
+2. 先跑 1 epoch smoke test；
+3. 确认教师权重不再恒为 `[0.25,0.25,0.25,0.25]`；
+4. 确认 agent loss 和 checkpoint 正常；
+5. 再决定是否运行 240 epochs 和 3 seeds。
+
+新的运行命令使用：
+
+```bash
+--checkpoint-dir /root/autodl-tmp/mtkd/checkpoints/student_rl_paper
+--trial paper_seed0
+```
+
+在完成完整 240 epochs 前，不要修改原 `MTKD-RL` 的已有 baseline。
+
 ## 本地与远端环境
 
 ### 本地工作区
