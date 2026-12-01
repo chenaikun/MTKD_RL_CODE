@@ -1,6 +1,115 @@
 # MTKD-RL 项目进度与跨设备交接
 
-更新时间：2026-11-30（Asia/Shanghai）
+更新时间：2026-12-01（Asia/Shanghai）
+
+## 2026-12-01 已交付：独立修复版 MTKD-RL-paper-v2（优先阅读）
+
+用户已要求修改代码并准备上传云端。已完成独立版本，原 `MTKD-RL-paper` v1 源码及 77.87% 历史结果保留。
+
+```text
+本地目录：/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-RL-paper-v2
+建议云端：/root/autodl-tmp/mtkd/MTKD-RL-paper-v2
+上传压缩包：/Users/monkey/Documents/Codex/2026-11-29/yue/outputs/MTKD-RL-paper-v2.tar.gz
+```
+
+说明文档：[UPLOAD_AND_RUN.md](MTKD-RL-paper-v2/UPLOAD_AND_RUN.md)。验证记录：[VALIDATION.md](MTKD-RL-paper-v2/VALIDATION.md)。
+
+已实现：
+
+- 默认更新学生及适配器后重新前向计算 reward；复用相同图像与随机掩码，恢复额外前向产生的 BN 统计和随机状态。
+- `--reward-timing pre/post` 和 `--weight-mode policy/uniform`；保留 v1 的其他算法目标和默认超参数，便于单项对照。
+- 完整 epoch 边界续训，恢复模型、策略、适配器、优化器、RNG、数据随机流和历史 best；独立评估支持旧 DataParallel checkpoint。
+- 全样本的双权重头/回报统计、源码与教师哈希；教师路径自动从已有 AutoDL 根目录查找。
+- 修复混合尺寸特征对齐的顺序依赖，验证当前默认同尺寸配置的行为不变。
+
+本地 **19 项 CPU 测试全部通过**，包含真实四教师/ShuffleV2 网络结构的合成训练，以及 workers=0/2 的连续训练和续训完整状态一致性。数据加载变换和启动脚本也已检查。云端真实数据训练尚未启动；v2 没有可报告的 CIFAR-100 精度。
+
+下一步云端命令：
+
+```bash
+cd /root/autodl-tmp/mtkd/MTKD-RL-paper-v2
+bash scripts/run_autodl.sh test
+bash scripts/run_autodl.sh smoke
+# 两轮正常后：
+bash scripts/run_autodl.sh pre_short && bash scripts/run_autodl.sh post_short
+```
+
+smoke 运行两轮；short 在计划 240 轮的配置下完成前 20 轮停止，可使用 `resume` 从第 21 轮继续。不会重复已完成的短程训练。各模式的 last 路径记录在对应 checkpoint 根目录的 `LAST_CHECKPOINT.txt`。旧 v1 checkpoint 仅用于评估，不用于 v2 完整续训。新版本是明确解释下的修复与对照实现，不标为已严格复现论文，也不保证超过 AVER。
+
+## 2026-12-01 审计结论与方法速记（v2 修复前的记录）
+
+本节依据用户提供的训练日志及 2026-12-01 本地代码审计更新。后文 2026-11-30 的记录保留用于追溯，其中“已严格按论文修改”“负 advantage 已保留”等旧判断已被本节修正。论文有歧义的地方，应记录采用的解释，不能把某一种修改自动认定为官方正确实现。
+
+### 已完成的三组实验
+
+均为 CIFAR-100、ShuffleV2、四教师、240 epochs、seed 0；RL 两组使用 `--dynamic`。结果来自用户提供的 AutoDL 日志，尚未直接连接远端核验源码哈希。
+
+| 版本 | Best Top-1 | Last Top-1 | Best 相对 AVER |
+|---|---:|---:|---:|
+| AVER | 78.38% | 78.09% | — |
+| 原始 RL | 78.08% | 77.81% | -0.30 个百分点 |
+| MTKD-RL-paper 修改版 v1 | 77.87% | 77.53% | -0.51 个百分点 |
+
+修改版于 **2026-11-30 23:17:54（日志时间）** 完成最佳模型重载复测。Best Top-5 为 94.78%，Last Top-5 为 94.79%；对应分类损失分别为 0.95041、0.94388。最终日志 epoch 为 239，即完成 240 轮。最佳 checkpoint 所属 epoch 尚未读取，不能把末尾复测使用的 epoch 239 当作最佳轮次。
+
+修改版完整运行目录：
+
+```text
+/root/autodl-tmp/mtkd/checkpoints/student_rl_paper_full/ShuffleV2_cifar100_rl_paper_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_430-11-2026_19-54-42
+```
+
+注意目录是 `student_rl_paper_full`，而不是 `student_rl_paper`。本次结果归档为“修改版 v1 的单 seed 实验”，不标为已验证的严格论文复现。
+
+论文 Table 1 对应列的 AVER 为 76.83±0.34%，MTKD-RL 为 78.39±0.14%，是三次运行的统计结果。本地 AVER 高出其参考值 1.55 个百分点，比较时仍需核对训练与模型选择协议；一个 seed 的最佳值不能与三次统计视为等价。
+
+### 方法速记：只先记住这一个训练循环
+
+论文依据为本地 11 页版本 [MTKD-RL arXiv 论文](tmp/pdfs/MTKD-RL-arxiv-2502.18510.pdf)，重点看 Figure 1、Eq. (5)–(8)、Algorithm 1/2；需要对照策略网络结构时再看 Appendix A.1。
+
+```text
+图像 → 冻结的多个教师 + 正在训练的学生
+     → 状态：教师表现、教师/学生预测与特征的差距等
+     → 策略网络：输出每个样本的教师权重（logit、feature 两组）
+     → 学生：用加权蒸馏损失更新参数
+     → 回报：根据学生表现及师生差距给出反馈
+     → 用收集的反馈更新策略，再进入下一轮
+```
+
+对应当前默认损失，可简记为：
+
+```text
+学生损失 = CE + Σ_m w_logit[m] × KL_m + 5 × Σ_m w_feature[m] × MSE_m
+AVER：两个权重头都固定为 1/4
+RL：希望根据样本状态学习两个权重头
+```
+
+教师提供知识，学生接受蒸馏，agent 决定训练时各教师的贡献。论文的训练意图是更新学生后获得反馈；当前代码复用了更新前输出，这正是要验证和修复的差异。该项目的学生分类测试路径只运行学生模型。
+
+### 已审计确认，以及尚未证明的部分
+
+审计报告：[MTKD_RL_PAPER_AUDIT_2026-12-01.md](/Users/monkey/Documents/Codex/2026-11-29/yue/outputs/MTKD_RL_PAPER_AUDIT_2026-12-01.md)。报告附有 CPU 诊断结果和源码哈希，训练源码未因本次审计而修改。
+
+1. **真实训练路径的 reward 仍使用更新前输出。** 虽然计算语句位于 `optimizer.step()` 后，张量没有重新前向。合成测试已确认；修复时必须说明第二次前向的 BatchNorm 处理方式。
+2. **续训与独立评估入口有缺陷。** 包括 DataParallel 键名前缀、恢复状态不完整、epoch 重复和 `--evaluate` 未生效；这些不解释未中断的本次完整训练掉点。
+3. **不能再宣称逐字实现 Eq. (7)。** 印刷更新符号与奖励更好教师的文字目标存在冲突，当前代码采用奖励最大化方向。翻转符号并非合理的自动修复。
+4. **“真实训练保留了负 advantage”的旧说明不成立。** 当前归一化对负损失 reward 通常产生全正值；但共享基线在权重和为 1 的线性目标中梯度抵消，不能因此推断差教师权重不会下降。
+5. **agent 不是每轮只有一步更新。** 默认在 epoch 末集中触发，但内部逐个历史 batch 更新，约 782 步/epoch。更改此机制应独立记录。
+6. **日志表明末期部分样本权重高度集中。** 不同记录选择不同教师；还不能认定全数据只选同一教师。当前目标本身可能偏向极端权重，但尚未证明这就是精度下降的原因。
+7. **首轮 1/M 是主动改动。** Algorithm 1 写的是全 1，因此修改版同时改变了多个因素，不是单变量实验。
+
+本地诊断使用 CPU/PyTorch 2.8.0，没有实际远端教师 checkpoint 和 CIFAR-100 完整验证。修复后能否超过 AVER、能否达到论文数值，仍需实验回答。
+
+### 下一步：先获得可解释的对照，再决定正式训练
+
+以下保留审计时制定的计划。独立 v2 修复、正确性检查及等权与 AVER 的更新/梯度检查现已完成，详见文首；云端短程和完整训练尚未启动。
+
+1. 保留三组历史实验。先备份远端实际源码、启动参数、日志与 checkpoint；本地源码哈希不能替代远端版本确认。暂不扩展 Table 1 的其他学生和更多 seeds。
+2. 在独立版本中修复 reward 时序、续训和评估入口。明确 BatchNorm 的额外前向协议；用小型自动测试验证反馈确实来自更新后的学生、评估不训练、续训恢复完整状态。
+3. 做便宜的 AVER 一致性检查：同一 batch、同一学生和适配器参数、同一损失系数下，把两个权重头都固定为 1/4，对比 AVER 与 RL 路径的损失和梯度。先排除训练框架差异。
+4. 做两组匹配的约 20 轮诊断：一组保留 v1 的旧输出 reward，一组采用重新前向的更新后 reward。固定相同初始化、数据顺序和其他超参数；不能只设相同 seed 就假设两个入口自动一致。记录两个权重头的熵、最大权重、教师选择频率及 reward 分布。
+5. 短程实验用于检查机制和数值，不能据此宣布最终精度优劣。通过正确性检查后，再安排匹配 240 轮及多 seed 的正式比较；熵正则、权重下限、agent 学习率分别作为后续独立消融。
+
+研究主线仍是用户已确定的公开 RGB–红外数据上的多模态检测蒸馏。CIFAR 阶段的目标是获得可信的基线、可解释的实现和可复用训练框架。若规范对照仍未观察到增益，应如实报告，再推进多模态教师互补性与静态蒸馏基线；不把精确达到 78.39% 当作继续课题的前提。
 
 ## 给新对话的说明
 
@@ -13,7 +122,7 @@
 
 SSH 密码没有写入本文档，请从私有渠道获取，不要把密码提交到 Git。
 
-## 2026-11-30 今日进展与核心结论
+## 2026-11-30 进展与核心结论（历史记录，修正见文首）
 
 ### 1. 原始 MTKD-RL seed 0 已完成
 
@@ -156,7 +265,9 @@ CE + Σ_m w_logit[m] * KL(student, teacher_m)
    + feat_weight * Σ_m w_feature[m] * FeatureLoss(student, teacher_m)
 ```
 
-## 已创建：MTKD-RL-paper（按论文公式的独立版本）
+## 2026-11-30 创建：MTKD-RL-paper（修改版 v1，历史记录）
+
+> 2026-12-01 核验说明：下述“符合论文公式”“负 advantage 被保留”和 smoke test 建议是当时的判断，部分已被后续审计修正。该版本现已完成 240 轮，best 为 77.87%；不要按这里的旧计划重复启动。具体差异与下一步以文首和审计报告为准。
 
 已从原 `MTKD-RL` 复制出新目录：
 
@@ -507,9 +618,11 @@ Test top-1 accuracy: 78.08
 - 4090D 上 AVER 约 42～46 秒/epoch，RL 末期训练部分约 47～48 秒/epoch（另有 agent 更新和测试时间）；
 - 正式 AVER 240 epochs、seed 0 已完成，last Top-1 为 78.09%，best Top-1 为 78.38%；
 - 原始 MTKD-RL 240 epochs、seed 0 已完成，last Top-1 为 77.81%，best Top-1 为 78.08%，最佳模型已重载复测；
-- 该 seed 下 RL 的 best 和 last 分别比 AVER 低 0.30、0.28 个百分点。
+- 原始 RL 在该 seed 下的 best 和 last 分别比 AVER 低 0.30、0.28 个百分点；
+- 修改版 MTKD-RL-paper v1 已完成 240 轮，best 77.87%，last 77.53%，best 比 AVER 低 0.51 个百分点；
+- 本地代码/论文审计及 CPU 诊断已完成；原 v1 保留，独立 v2 已修复 reward 时序、续训、评估等问题，19 项测试通过；尚未启动新的云端训练。
 
-下一步先保存当前基线和代码版本，核对远端 agent/reward 实现及两种方法的训练协议，再安排独立版本修复、小规模正确性测试和相同 seeds 的重复实验。无需重跑已完成的教师和这两项 seed 0 实验。
+下一步上传文首的 v2 目录，运行云端测试、两轮 smoke test 和回报时序的短程对照。无需重跑已完成的教师和三项历史 seed 0 实验。
 
 ## 已完成实验的复核命令
 
@@ -871,12 +984,13 @@ df -h
 
 1. 正式 AVER 240 epochs、seed 0 已完成（best 78.38%，last 78.09%）；
 2. 原始 MTKD-RL 240 epochs、seed 0 已完成（best 78.08%，last 77.81%），不要重复启动；
-3. 当前 `setting.py` 是否仍指向四个 official 教师；
-4. 是否已经对 `train_loops.py` 做修改；
-5. 若已修改，先找到原始备份或 Git diff；
-6. 不要重复训练已经确认正常的四个教师；
-7. 当前 RL 未超过 AVER，先不要继续跑新的 seeds，优先做实现审计和 toy test；
-8. 阅读源码副本时先从 `MTKD-RL-annotated/START_HERE.md` 开始。
+3. 修改版 MTKD-RL-paper v1 240 epochs、seed 0 已完成（best 77.87%，last 77.53%），目录为 `student_rl_paper_full`；
+4. 当前 `setting.py` 是否仍指向四个 official 教师；
+5. 2026-12-01 审计和 CPU 诊断已完成，先读已有报告；审计本身没有修改训练源码；
+6. 修改前保存远端实际源码与参数，保留 v1 和原版，不覆盖历史实验；
+7. 不要重复训练已经确认正常的四个教师；
+8. 独立 v2 修复和 19 项本地测试已完成，下一项是上传、云端 smoke 与受控短程对照，暂不扩展新的学生和 seeds；
+9. 阅读原版源码副本时可从 `MTKD-RL-annotated/START_HERE.md` 开始，并结合最新审计理解差异。
 
 推荐检查命令：
 

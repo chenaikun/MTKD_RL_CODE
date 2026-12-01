@@ -1,0 +1,26 @@
+test_shuffle_and_four_real_teacher_architectures_two_steps (__main__.RealArchitectureTests)
+Random teacher weights and synthetic images; checks shapes/gradients, not accuracy. ... ok
+test_evaluate_does_not_load_teachers_or_optimize_legacy_checkpoint (__main__.RunnerTests) ... ok
+test_legacy_training_resume_rejected (__main__.RunnerTests) ... ok
+test_missing_teacher_fails_without_training (__main__.RunnerTests) ... ok
+test_policy_pre_post_and_uniform_start_from_same_student (__main__.RunnerTests) ... ok
+test_resume_cannot_silently_change_algorithm (__main__.RunnerTests) ... ok
+test_resume_matches_uninterrupted_all_states (__main__.RunnerTests) ... ok
+test_resume_matches_uninterrupted_with_workers (__main__.RunnerTests) ... ok
+test_resume_recovers_interrupted_checkpoint_save_and_discards_unsaved_stats (__main__.RunnerTests) ... ok
+test_default_transfeat_unchanged_for_four_equal_teacher_sizes (__main__.TrainingTests) ... ok
+test_legacy_dataparallel_keys (__main__.TrainingTests) ... ok
+test_normalization_and_real_dynamic_update (__main__.TrainingTests) ... Epoch:0, agent Loss:-5.993521
+ok
+test_post_reward_uses_updated_outputs_and_one_bn_update (__main__.TrainingTests) ... ok
+test_pre_reward_matches_old_outputs (__main__.TrainingTests) ... ok
+test_reward_context_restores_buffers_rng_and_modes_on_error (__main__.TrainingTests) ... ok
+test_shared_baseline_does_not_change_gradient (__main__.TrainingTests) ... ok
+test_stats_count_all_samples_and_mark_uniform_ties (__main__.TrainingTests) ... ok
+test_transfeat_each_teacher_uses_original_feature (__main__.TrainingTests) ... ok
+test_uniform_matches_aver_gradients_and_update (__main__.TrainingTests) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 225.863s
+
+OK
