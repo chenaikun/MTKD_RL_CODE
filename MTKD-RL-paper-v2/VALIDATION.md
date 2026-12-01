@@ -2,6 +2,14 @@
 
 日期：2026-12-01。Python 3.9.6、PyTorch 2.8.0、torchvision 0.23.0、NumPy 1.26.4，macOS CPU；测试没有连接 AutoDL。
 
+## 云端反馈与测试修正（2026-12-01）
+
+用户首次在 AutoDL 运行时，19 项中 18 项通过；`test_legacy_dataparallel_keys` 比较源/目标权重时混用了 CUDA 与 CPU。单 GPU 环境下 `DataParallel(source)` 会把 source 移到 GPU，加载目标仍为 CPU。已将该项比较前的 source 显式移回 CPU，保留真实 DataParallel 键名加载测试。
+
+这次只修改测试的设备处理，训练算法与 checkpoint 加载函数没有变化。后续两个相关测试（键名兼容与旧 checkpoint 独立评估）已在本地 CPU 复测；云端需重新运行测试，成功后启动 smoke。首次使用 `test && smoke`，测试失败时 smoke 尚未执行。
+
+## 首次完整本地验证
+
 ```text
 python tests/test_v2.py
 Ran 19 tests in 225.863s

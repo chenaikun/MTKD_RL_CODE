@@ -4,7 +4,66 @@
 
 ## 2026-12-01 已交付：独立修复版 MTKD-RL-paper-v2（优先阅读）
 
+### 云端最新结果：pre/post 均已完成 20 轮，精度对照已补齐
+
+依据用户提供的终端日志和截图记录，尚未直接连接云端读取文件。
+
+| 实验 | 已确认轮数 | Last Top-1 | Best Top-1 | 最佳轮次 |
+|---|---:|---:|---:|---:|
+| v2 pre（旧输出回报） | 20 | 65.38% | 65.38% | 20 |
+| v2 post（更新后回报） | 20 | 65.26% | 65.74% | 16 |
+
+pre 的 checkpoint 检查输出已确认计划总轮数为 240，设置为 `seed=0`、`reward_timing=pre`、`weight_mode=policy`、`dynamic=true`。实际目录：
+
+```text
+/root/autodl-tmp/mtkd/checkpoints/student_rl_v2_pre_short/ShuffleV2_v2_pre_short_seed0_20261201_200627_266640
+```
+
+20 轮对照中，post 的 Best Top-1 比 pre 高 **0.36 个百分点**，但 Last Top-1 低 **0.12 个百分点**。最佳与末轮的方向不一致，且仅为单 seed 的早期结果，不能认定 post 已稳定提分，也不能判断其最终能否超过 AVER。
+
+post 在 **2026-12-01 20:59:40（日志时间）** 完成最佳模型复测并按计划停止。Last Top-5 为 89.74%，分类损失为 1.41072；Best Top-5 为 89.71%，分类损失为 1.36425。这里是短程结果，不能直接与历史 240 轮精度作方法优劣比较。
+
+post 由两轮 smoke checkpoint 续训，仍保存在以下目录，不是 `student_rl_v2_post_short`：
+
+```text
+/root/autodl-tmp/mtkd/checkpoints/student_rl_v2_smoke/ShuffleV2_v2_smoke_seed0_20261201_193950_001769
+```
+
+该实验两轮 smoke 的 best/last Top-1 为 30.38%，Top-5 为 62.07%；随后续训到 20 轮，没有重新开始。
+
+第 20 轮全体 50,000 个训练样本的策略统计：
+
+- Logit 教师平均权重约 `[0.338616, 0.000234, 0.348623, 0.312527]`，按 RegNetY、RegNetX、ResNet32x4、WRN28-4 顺序；第二个教师平均权重约 0.0234%。
+- Logit 平均最大权重 0.9701，平均熵 0.0755 nats；81.294% 的样本最大权重 ≥0.99。
+- Feature 平均最大权重 0.9699，平均熵 0.0768 nats；81.124% 的样本最大权重 ≥0.99。
+- Logit argmax 频率约 `[33.898%, 0%, 34.894%, 31.208%]`。属于逐样本权重高度集中，选择分散到第 1/3/4 个教师；不能说全数据只使用同一个教师。
+- 每轮 agent 更新 782 步；策略分支融合系数 logit 约 0.99921、feature 约 0.99896。融合系数与教师权重是不同统计量。
+
+这些统计说明更新后回报版本也出现了高度集中的教师权重，尚不能证明它对最终精度有害或有益。pre 精度已补齐，但完整权重统计尚未提供；两组接近的分支融合系数不能替代教师权重分布的对照。
+
+速度记录：第 8 轮 checkpoint 时间为 20:39:26，第 20 轮为 20:59:39，间隔 1,213 秒，后 12 轮平均 **101.08 秒/轮**（含训练、策略更新、测试及保存之间的整体间隔）。这是日志实测区间，不能由此单独确定减速来源。
+
+当前建议：保持现有训练代码及参数，先将已完成 20 轮的 post 续训至计划的 240 轮，获得修复版完整结果。该建议尚未确认在云端执行。若要判断回报时序本身对最终精度的影响，仍需匹配的 pre 完整训练；不能用 v1 历史结果代替这一控制实验。
+
+在已有 screen 会话中执行（从第 21 轮继续；不附加 `--stop-after-epoch 20`）：
+
+```bash
+cd /root/autodl-tmp/mtkd/MTKD-RL-paper-v2
+post_ckpt=$(cat /root/autodl-tmp/mtkd/checkpoints/student_rl_v2_smoke/LAST_CHECKPOINT.txt)
+bash scripts/run_autodl.sh resume "$post_ckpt"
+```
+
+post 的输出仍保存在上述 `student_rl_v2_smoke` 目录。按已测约 101 秒/轮估计，剩余 220 轮约需 6.2 小时，实际用时可能变化。训练结束后读取简短精度输出：
+
+```bash
+bash scripts/run_autodl.sh inspect /root/autodl-tmp/mtkd/checkpoints/student_rl_v2_smoke/LAST_CHECKPOINT.txt | sed -n '1,8p'
+```
+
+### v2 交付与检查历史
+
 用户已要求修改代码并准备上传云端。已完成独立版本，原 `MTKD-RL-paper` v1 源码及 77.87% 历史结果保留。
+
+云端首次检查反馈：19 项测试中 18 项通过，`test_legacy_dataparallel_keys` 的比较混用 CUDA/CPU；当时由于命令用 `&&` 连接，GPU smoke 未启动。之后已修正该测试的设备处理并更新上传包，训练源码不变；用户随后成功运行两轮 GPU smoke，再续训到 20 轮。
 
 ```text
 本地目录：/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-RL-paper-v2
@@ -22,9 +81,9 @@
 - 全样本的双权重头/回报统计、源码与教师哈希；教师路径自动从已有 AutoDL 根目录查找。
 - 修复混合尺寸特征对齐的顺序依赖，验证当前默认同尺寸配置的行为不变。
 
-本地 **19 项 CPU 测试全部通过**，包含真实四教师/ShuffleV2 网络结构的合成训练，以及 workers=0/2 的连续训练和续训完整状态一致性。数据加载变换和启动脚本也已检查。云端真实数据训练尚未启动；v2 没有可报告的 CIFAR-100 精度。
+本地 **19 项 CPU 测试全部通过**，包含真实四教师/ShuffleV2 网络结构的合成训练，以及 workers=0/2 的连续训练和续训完整状态一致性。数据加载变换和启动脚本也已检查。云端已有上方的 20 轮短程结果；v2 尚未完成 240 轮训练。
 
-下一步云端命令：
+最初交付时的运行命令（历史记录，请勿重复启动已完成的 smoke/pre）：
 
 ```bash
 cd /root/autodl-tmp/mtkd/MTKD-RL-paper-v2
@@ -33,6 +92,8 @@ bash scripts/run_autodl.sh smoke
 # 两轮正常后：
 bash scripts/run_autodl.sh pre_short && bash scripts/run_autodl.sh post_short
 ```
+
+实际 post 使用 smoke checkpoint 的 resume，未按这段历史命令新建 post_short；后续以实际保存目录为准。
 
 smoke 运行两轮；short 在计划 240 轮的配置下完成前 20 轮停止，可使用 `resume` 从第 21 轮继续。不会重复已完成的短程训练。各模式的 last 路径记录在对应 checkpoint 根目录的 `LAST_CHECKPOINT.txt`。旧 v1 checkpoint 仅用于评估，不用于 v2 完整续训。新版本是明确解释下的修复与对照实现，不标为已严格复现论文，也不保证超过 AVER。
 
@@ -101,7 +162,7 @@ RL：希望根据样本状态学习两个权重头
 
 ### 下一步：先获得可解释的对照，再决定正式训练
 
-以下保留审计时制定的计划。独立 v2 修复、正确性检查及等权与 AVER 的更新/梯度检查现已完成，详见文首；云端短程和完整训练尚未启动。
+以下保留审计时制定的计划。独立 v2 修复、正确性检查及等权与 AVER 的更新/梯度检查现已完成；云端 pre/post 均已完成 20 轮并补齐精度，详见文首。v2 完整 240 轮尚未完成。
 
 1. 保留三组历史实验。先备份远端实际源码、启动参数、日志与 checkpoint；本地源码哈希不能替代远端版本确认。暂不扩展 Table 1 的其他学生和更多 seeds。
 2. 在独立版本中修复 reward 时序、续训和评估入口。明确 BatchNorm 的额外前向协议；用小型自动测试验证反馈确实来自更新后的学生、评估不训练、续训恢复完整状态。
@@ -620,9 +681,9 @@ Test top-1 accuracy: 78.08
 - 原始 MTKD-RL 240 epochs、seed 0 已完成，last Top-1 为 77.81%，best Top-1 为 78.08%，最佳模型已重载复测；
 - 原始 RL 在该 seed 下的 best 和 last 分别比 AVER 低 0.30、0.28 个百分点；
 - 修改版 MTKD-RL-paper v1 已完成 240 轮，best 77.87%，last 77.53%，best 比 AVER 低 0.51 个百分点；
-- 本地代码/论文审计及 CPU 诊断已完成；原 v1 保留，独立 v2 已修复 reward 时序、续训、评估等问题，19 项测试通过；尚未启动新的云端训练。
+- 本地代码/论文审计及 CPU 诊断已完成；原 v1 保留，独立 v2 已修复 reward 时序、续训、评估等问题，19 项测试通过；云端 post 已完成 20 轮，best 65.74%、last 65.26%，pre 精度待补。
 
-下一步上传文首的 v2 目录，运行云端测试、两轮 smoke test 和回报时序的短程对照。无需重跑已完成的教师和三项历史 seed 0 实验。
+下一步读取 pre 的精度和完整策略统计，与已完成的 post 20 轮结果对照，再决定是否继续完整训练。无需重跑已完成的教师、三项历史 seed 0 实验或这次短程实验。
 
 ## 已完成实验的复核命令
 
@@ -989,7 +1050,7 @@ df -h
 5. 2026-12-01 审计和 CPU 诊断已完成，先读已有报告；审计本身没有修改训练源码；
 6. 修改前保存远端实际源码与参数，保留 v1 和原版，不覆盖历史实验；
 7. 不要重复训练已经确认正常的四个教师；
-8. 独立 v2 修复和 19 项本地测试已完成，下一项是上传、云端 smoke 与受控短程对照，暂不扩展新的学生和 seeds；
+8. 独立 v2 修复、19 项本地测试和云端 post 20 轮已完成；下一项是补齐 pre 精度和策略统计进行比较，暂不扩展新的学生和 seeds；
 9. 阅读原版源码副本时可从 `MTKD-RL-annotated/START_HERE.md` 开始，并结合最新审计理解差异。
 
 推荐检查命令：

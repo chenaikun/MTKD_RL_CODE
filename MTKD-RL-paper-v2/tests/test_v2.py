@@ -215,7 +215,7 @@ class TrainingTests(unittest.TestCase):
     def test_legacy_dataparallel_keys(self):
         source, target = Tiny(), Tiny()
         load_model_state(target, nn.DataParallel(source).state_dict())
-        assert_tree_equal(self, source.state_dict(), target.state_dict())
+        assert_tree_equal(self, source.cpu().state_dict(), target.state_dict())
 
     def test_normalization_and_real_dynamic_update(self):
         sys.path.insert(0, str(ROOT / 'tests'))

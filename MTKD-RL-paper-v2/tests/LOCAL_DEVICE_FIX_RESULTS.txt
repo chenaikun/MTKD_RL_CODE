@@ -1,0 +1,7 @@
+test_legacy_dataparallel_keys (__main__.TrainingTests) ... ok
+test_evaluate_does_not_load_teachers_or_optimize_legacy_checkpoint (__main__.RunnerTests) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.100s
+
+OK
