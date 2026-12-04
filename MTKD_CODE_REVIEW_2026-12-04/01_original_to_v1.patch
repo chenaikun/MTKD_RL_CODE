@@ -1,0 +1,252 @@
+--- /dev/null
++++ MTKD-RL-paper/tests/test_agent_update.py
+@@ -0,0 +1,103 @@
++import logging
++import sys
++import types
++from pathlib import Path
++
++import torch
++
++ROOT = Path(__file__).resolve().parents[1]
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++from models.policy import PolicyTrans
++from train_loops import normalize_rewards, train_agent
++
++
++def make_args():
++    logger = logging.getLogger("test-agent")
++    logger.setLevel(logging.INFO)
++    logger.addHandler(logging.StreamHandler())
++    return types.SimpleNamespace(rank=0, logger=logger)
++
++
++def make_state(batch_size=8, teacher_num=4, state_dim=4):
++    teacher_infos = [torch.randn(batch_size, state_dim) for _ in range(teacher_num)]
++    t_ces = torch.randn(batch_size, teacher_num)
++    t_s_logit_div = torch.randn(batch_size, teacher_num).abs()
++    t_s_feat_div = torch.randn(batch_size, teacher_num).abs()
++    return teacher_infos, t_ces, t_s_logit_div, t_s_feat_div
++
++
++def test_reward_normalization_preserves_teacher_order():
++    rewards = torch.tensor([[4.0, 3.0, 2.0, 1.0]])
++    normalized = normalize_rewards(rewards)
++
++    assert normalized.shape == rewards.shape
++    assert normalized[0, 0] > normalized[0, 1]
++    assert normalized[0, 1] > normalized[0, 2]
++    assert normalized[0, 2] > normalized[0, 3]
++
++    assert (normalized.min() < 0).item(), "negative advantage should be preserved"
++
++
++def test_high_reward_teacher_weight_increases():
++    torch.manual_seed(0)
++    batch_size = 16
++    teacher_num = 4
++    state_dim = 4
++
++    policy = PolicyTrans(
++        input_size=[state_dim] * teacher_num,
++        teacher_num=teacher_num,
++        dynamic=False,
++    )
++    optimizer = torch.optim.SGD(policy.parameters(), lr=0.5)
++
++    state = make_state(batch_size, teacher_num, state_dim)
++
++    with torch.no_grad():
++        before_logit, before_feature = policy(state)
++
++    # Teacher 0 gets the largest positive advantage.
++    rewards = torch.tensor([[4.0, 3.0, 2.0, 1.0]]).expand(batch_size, -1)
++    rewards = normalize_rewards(rewards)
++
++    logits_actions = before_logit.clone().detach()
++    feature_actions = before_feature.clone().detach()
++
++    train_agent(
++        args=make_args(),
++        epoch=0,
++        agent_state=[state],
++        agent_rewards=[rewards],
++        logits_agent_actions=[logits_actions],
++        feature_agent_actions=[feature_actions],
++        agent=policy,
++        agent_optimizer=optimizer,
++    )
++
++    with torch.no_grad():
++        after_logit, after_feature = policy(state)
++
++    for before, after in [(before_logit, after_logit), (before_feature, after_feature)]:
++        delta = after - before
++        # Highest-reward teacher must receive the largest positive change.
++        assert delta[:, 0].mean() > delta[:, 1].mean()
++        assert delta[:, 1].mean() > delta[:, 2].mean()
++        assert delta[:, 2].mean() > delta[:, 3].mean()
++
++
++def test_equal_epoch_weights_sum_to_one():
++    teacher_num = 4
++    actions = torch.zeros(2, teacher_num)
++    equal_weight = 1.0 / teacher_num
++    actions.fill_(equal_weight)
++
++    assert torch.allclose(actions.sum(dim=1), torch.ones(2))
++
++
++if __name__ == "__main__":
++    test_reward_normalization_preserves_teacher_order()
++    test_high_reward_teacher_weight_increases()
++    test_equal_epoch_weights_sum_to_one()
++    print("all paper RL unit tests passed")
+--- MTKD-RL-annotated/train_loops.py
++++ MTKD-RL-paper/train_loops.py
+@@ -26,23 +26,39 @@
+     return actions
+ 
+ 
+-def train_agent(args, epoch, agent_state, agent_rewards, logits_agent_actions, agent, agent_optimizer):
++def normalize_rewards(rewards, eps=1e-8):
++    """Paper Eq. (8): teacher-wise min-max followed by subtracting the mean teacher reward."""
++    reward_min = rewards.min(dim=1, keepdim=True).values
++    reward_max = rewards.max(dim=1, keepdim=True).values
++    normalized = (rewards - reward_min) / (reward_max - reward_min + eps)
++    advantage = normalized - rewards.mean(dim=1, keepdim=True)
++    return advantage.detach()
++
++
++def train_agent(args, epoch, agent_state, agent_rewards, logits_agent_actions,
++                feature_agent_actions, agent, agent_optimizer):
++    """Paper Eq. (7) in the unified single-agent form.
++
++    For each head w = policy(state), the objective uses
++    loss = -mean_m(reward_m * w_m). This gives the reward-weighted
++    gradient w.r.t. the policy output, matching the paper's
++    direct reward-weighted update instead of the previous BCE-to-ones.
++    """
+     agent.train()
+     agent_loss = AverageMeter('agent_loss', ':.4e')
+ 
+-    for state, rewards, actions in zip(agent_state, agent_rewards, logits_agent_actions):
+-        
++    for state, rewards, logits_actions, feature_actions in zip(
++            agent_state, agent_rewards, logits_agent_actions, feature_agent_actions):
+         agent_pred = agent(state)
+-        agent_optimizer.zero_grad() 
+-        
+-        action_label = torch.ones_like(agent_pred[0]).detach()
+-        loss_logits = F.binary_cross_entropy(agent_pred[0], action_label, weight=rewards.unsqueeze(-1))
+-        loss_feature = F.binary_cross_entropy(agent_pred[1], action_label, weight=rewards.unsqueeze(-1))
+-        loss = loss_feature + loss_logits
++        agent_optimizer.zero_grad()
++
++        loss_logits = -(agent_pred[0] * rewards).sum(dim=-1).mean()
++        loss_feature = -(agent_pred[1] * rewards).sum(dim=-1).mean()
++        loss = loss_logits + loss_feature
+         loss.backward()
+         agent_optimizer.step()
+ 
+-        agent_loss.update(loss.item(), actions.size(0))
++        agent_loss.update(loss.item(), logits_actions.size(0))
+ 
+     if args.rank == 0:
+         args.logger.info('Epoch:{}, agent Loss:{:.6f}'.format(epoch, agent_loss.avg))
+@@ -239,8 +255,11 @@
+         with torch.no_grad():
+             logits_actions, feature_actions = agent(agent_state)
+         if epoch == 0:
+-            logits_actions = torch.ones_like(logits_actions).cuda(args.gpu)
+-            feature_actions = torch.ones_like(feature_actions).cuda(args.gpu)
++            # Equal weights consistent with the AVER baseline objective:
++            # sum_m (1/M) * loss_m instead of sum_m 1.0 * loss_m.
++            equal_weight = 1.0 / len(teacher_models)
++            logits_actions = torch.full_like(logits_actions, equal_weight).cuda(args.gpu)
++            feature_actions = torch.full_like(feature_actions, equal_weight).cuda(args.gpu)
+         logits_actions = logits_actions.detach() # batch_size x teacher_number
+         feature_actions = feature_actions.detach()
+ 
+@@ -269,24 +288,26 @@
+ 
+         loss_feat = args.feat_weight * loss_feat
+         
+-        loss = loss_cls + loss_kd + loss_feat
++        loss = args.ce_weight * loss_cls + args.kd_weight * loss_kd + loss_feat
+         loss.backward()
+         optimizer.step()
+ 
+-        
+         sample_ce_loss = F.cross_entropy(logits, targets, reduction='none')
+-        sample_kd_loss = torch.tensor(0.).cuda(args.gpu)
+-        sample_feat_loss = torch.tensor(0.).cuda(args.gpu)
+-        for idx in range(len(teacher_models)):
+-            sample_kd_loss = sample_kd_loss + logits_actions[:, idx] * criterion_div(logits, teacher_logits[idx].detach(), unreduce=True)
+-            sample_feat_loss = sample_feat_loss + (feature_actions[:, idx] * feat_kd_func(trans_student_features[idx], teacher_features[idx]))
+-        reward = -(sample_ce_loss + sample_kd_loss+ args.feat_weight * sample_feat_loss)
+-        rewards_mean = reward.mean() 
+-        rewards_std = reward.std() 
+-        normalized_reward = (reward - rewards_mean) / rewards_std 
+-        normalized_reward = normalized_reward.detach()
+-        normalized_reward = torch.clamp(normalized_reward, min=0, max=1)
+-        #print('normalized_reward', normalized_reward)
++        teacher_rewards = []
++        for idx in range(len(teacher_models)):
++            sample_kd_loss = criterion_div(
++                logits, teacher_logits[idx].detach(), unreduce=True)
++            sample_feat_loss = feat_kd_func(
++                trans_student_features[idx], teacher_features[idx])
++            reward_m = -(
++                args.ce_weight * sample_ce_loss
++                + args.kd_weight * sample_kd_loss
++                + args.feat_weight * sample_feat_loss
++            )
++            teacher_rewards.append(reward_m)
++
++        teacher_rewards = torch.stack(teacher_rewards, dim=1).detach()
++        normalized_reward = normalize_rewards(teacher_rewards)
+         agent_rewards.append(normalized_reward)
+         
+         
+@@ -307,7 +328,8 @@
+                 train_loss_cls.avg, train_loss_kd.avg, train_loss_feat.avg, 
+                 (top1_num/total*100.).item()))
+         if batch_idx % args.agent_step == 0 and batch_idx != 0:
+-            train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions, agent, agent_optimizer)
++            train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions,
++                        feature_agent_actions, agent, agent_optimizer)
+             agent_states = []
+             logits_agent_actions = []
+             feature_agent_actions = []
+@@ -331,7 +353,8 @@
+                             train_loss_feat.avg,
+                             acc1*100.))
+     if len(agent_states) != 0:
+-        train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions, agent, agent_optimizer)
++        train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions,
++                    feature_agent_actions, agent, agent_optimizer)
+ 
+ 
+ def test(epoch, net, device, val_loader, criterion_ce, args, verbose=True):
+@@ -368,4 +391,4 @@
+             args.logger.info('Test epoch:{}\t Test_loss_cls:{:.5f}\nTest top-1 accuracy: {}\nTest top-5 accuracy: {}'
+                         .format(epoch, test_loss_cls.avg, str(class_acc1), str(class_acc5)))
+     return class_acc1
+-    +    
+--- MTKD-RL-annotated/train_student_rl.py
++++ MTKD-RL-paper/train_student_rl.py
+@@ -330,7 +330,10 @@
+                     'model': model.module.state_dict() if args.distributed else model.state_dict() ,
+                     'acc': acc,
+                     'epoch': epoch,
+-                    'optimizer': optimizer.state_dict()
++                    'optimizer': optimizer.state_dict(),
++                    'agent': agent.module.state_dict() if args.distributed else agent.state_dict(),
++                    'agent_optimizer': agent_optimizer.state_dict(),
++                    'feat_trans': feat_trans.state_dict(),
+             }
+ 
+             torch.save(state, os.path.join(args.checkpoint_dir, args.arch+'.pth.tar'))

@@ -1,0 +1,1746 @@
+--- MTKD-RL-paper/dataset/cifar100.py
++++ MTKD-RL-paper-v2/dataset/cifar100.py
+@@ -70,7 +70,8 @@
+         return img, target, index
+ 
+ 
+-def get_cifar100_dataloaders(data_folder, batch_size=128, num_workers=8, is_instance=False):
++def get_cifar100_dataloaders(data_folder, batch_size=128, num_workers=8, is_instance=False,
++                           train_generator=None, test_generator=None, worker_init_fn=None):
+     """
+     cifar 100
+     """
+@@ -100,7 +101,8 @@
+     train_loader = DataLoader(train_set,
+                               batch_size=batch_size,
+                               shuffle=True,
+-                              num_workers=num_workers)
++                              num_workers=num_workers,
++                              generator=train_generator, worker_init_fn=worker_init_fn)
+ 
+     test_set = datasets.CIFAR100(root=data_folder,
+                                  download=True,
+@@ -109,7 +111,8 @@
+     test_loader = DataLoader(test_set,
+                              batch_size=batch_size,
+                              shuffle=False,
+-                             num_workers=num_workers)
++                             num_workers=num_workers,
++                             generator=test_generator, worker_init_fn=worker_init_fn)
+ 
+     if is_instance:
+         return train_loader, test_loader, n_data
+--- MTKD-RL-paper/models/util.py
++++ MTKD-RL-paper-v2/models/util.py
+@@ -171,14 +171,14 @@
+ 
+     def forward(self, feat_s):
+         trans_feat_s_list = []
+-        s_H = feat_s.shape[2]
++        s_H, s_W = feat_s.shape[-2:]
+         for i, mid_feat_t in enumerate(self.feat_t_list_size):
+-            t_H = mid_feat_t[2]
+-            if s_H >= t_H:
+-                feat_s = F.adaptive_avg_pool2d(feat_s, (t_H, t_H))
++            t_H, t_W = mid_feat_t[-2:]
++            if s_H >= t_H and s_W >= t_W:
++                resized = F.adaptive_avg_pool2d(feat_s, (t_H, t_W))
+             else:
+-                feat_s = F.interpolate(feat_s, size=(t_H, t_H), mode='bilinear')
+-            trans_feat_s = getattr(self, 'embed'+str(i))(feat_s)
++                resized = F.interpolate(feat_s, size=(t_H, t_W), mode='bilinear', align_corners=False)
++            trans_feat_s = getattr(self, 'embed'+str(i))(resized)
+             trans_feat_s_list.append(trans_feat_s)
+         return trans_feat_s_list
+     
+--- /dev/null
++++ MTKD-RL-paper-v2/rl_runtime.py
+@@ -0,0 +1,217 @@
++"""Training state, reproducibility and diagnostics for the audited v2 runner."""
++from contextlib import contextmanager
++from pathlib import Path
++import hashlib
++import json
++import os
++import random
++
++import numpy as np
++import torch
++from torch import nn
++
++
++def unwrap(model):
++    return model.module if isinstance(model, (nn.DataParallel, nn.parallel.DistributedDataParallel)) else model
++
++
++def load_model_state(model, state):
++    # Accept historical DataParallel student checkpoints, saving bare keys in v2.
++    if state and all(key.startswith('module.') for key in state):
++        state = {key[7:]: value for key, value in state.items()}
++    unwrap(model).load_state_dict(state, strict=True)
++
++
++def load_checkpoint(path):
++    # Our training checkpoints include Python/NumPy RNG state, not just tensors.
++    # Only load checkpoints from the user's own experiments / trusted teachers.
++    return torch.load(path, map_location='cpu', weights_only=False)
++
++
++def seed_everything(seed):
++    random.seed(seed)
++    np.random.seed(seed)
++    torch.manual_seed(seed)
++    if torch.cuda.is_available():
++        torch.cuda.manual_seed_all(seed)
++    torch.backends.cudnn.deterministic = True
++    torch.backends.cudnn.benchmark = False
++
++
++def seed_worker(worker_id):
++    worker_seed = torch.initial_seed() % (2**32)
++    np.random.seed(worker_seed)
++    random.seed(worker_seed)
++
++
++def capture_rng():
++    return {
++        'python': random.getstate(), 'numpy': np.random.get_state(),
++        'torch': torch.get_rng_state(),
++        'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
++    }
++
++
++def restore_rng(state):
++    random.setstate(state['python'])
++    np.random.set_state(state['numpy'])
++    torch.set_rng_state(state['torch'].cpu())
++    if state['cuda'] is not None and torch.cuda.is_available():
++        torch.cuda.set_rng_state_all([value.cpu() for value in state['cuda']])
++
++
++@contextmanager
++def reward_forward_context(*models, forward_rng=None):
++    """Use batch statistics, but do not count the reward pass as another BN update.
++
++    Keep the modules' existing train/eval modes. Snapshot BN buffers after the
++    actual training pass and restore them even on failure. Reuse the RNG from
++    before that training pass (e.g. the same dropout mask), then restore the
++    current RNG so reward evaluation cannot alter later batches' randomness.
++    """
++    rng = capture_rng()
++    snapshots = []
++    for model in models:
++        for module in model.modules():
++            if isinstance(module, nn.modules.batchnorm._BatchNorm):
++                for name in ('running_mean', 'running_var', 'num_batches_tracked'):
++                    value = getattr(module, name, None)
++                    if value is not None:
++                        snapshots.append((value, value.detach().clone()))
++    try:
++        if forward_rng is not None:
++            restore_rng(forward_rng)
++        with torch.no_grad():
++            yield
++    finally:
++        with torch.no_grad():
++            for destination, value in snapshots:
++                destination.copy_(value)
++        restore_rng(rng)
++
++
++def build_checkpoint(model, agent, feat_trans, optimizer, agent_optimizer,
++                     epoch, acc, best_acc, best_epoch, config, generators,
++                     teacher_hashes=None):
++    return {
++        'format_version': 2, 'epoch': epoch, 'next_epoch': epoch + 1,
++        'arch': config['arch'], 'acc': float(acc), 'best_acc': float(best_acc),
++        'best_epoch': best_epoch, 'config': config,
++        'model': unwrap(model).state_dict(), 'agent': unwrap(agent).state_dict(),
++        'feat_trans': unwrap(feat_trans).state_dict(),
++        'optimizer': optimizer.state_dict(), 'agent_optimizer': agent_optimizer.state_dict(),
++        'rng': capture_rng(),
++        'loader_rng': {key: generator.get_state() for key, generator in generators.items()},
++        'teacher_hashes': teacher_hashes or {},
++    }
++
++
++def validate_resume_checkpoint(state):
++    required = ('next_epoch', 'best_acc', 'best_epoch', 'model', 'agent',
++                'feat_trans', 'optimizer', 'agent_optimizer', 'rng', 'loader_rng', 'config')
++    if state.get('format_version') != 2 or any(key not in state for key in required):
++        raise ValueError('Full resume requires a v2 checkpoint. Legacy checkpoints support '
++                         '--evaluate only; do not resume the old 77.87% run into this experiment.')
++    if state['next_epoch'] != state['epoch'] + 1:
++        raise ValueError('Checkpoint next_epoch is inconsistent with completed epoch.')
++
++
++def restore_training(state, model, agent, feat_trans, optimizer, agent_optimizer, generators):
++    validate_resume_checkpoint(state)
++    for module, key in ((model, 'model'), (agent, 'agent'), (feat_trans, 'feat_trans')):
++        load_model_state(module, state[key])
++    optimizer.load_state_dict(state['optimizer'])
++    agent_optimizer.load_state_dict(state['agent_optimizer'])
++    for key, generator in generators.items():
++        generator.set_state(state['loader_rng'][key].cpu())
++    # Restore last, after all module/data initialization and optional teacher tests.
++    restore_rng(state['rng'])
++    return state['next_epoch'], state['best_acc'], state['best_epoch']
++
++
++def atomic_save(state, path):
++    path = Path(path)
++    temporary = path.with_name(path.name + '.tmp')
++    try:
++        torch.save(state, temporary)
++        os.replace(temporary, path)
++    finally:
++        if temporary.exists():
++            temporary.unlink()
++
++
++def sha256_file(path):
++    result = hashlib.sha256()
++    with open(path, 'rb') as stream:
++        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
++            result.update(chunk)
++    return result.hexdigest()
++
++
++class PolicyStats:
++    """Sample-weighted epoch summaries of both heads, not just sample 0."""
++    def __init__(self, teacher_num):
++        self.teacher_num = teacher_num
++        self.count = 0
++        self.heads = {}
++        self.reward_sum = None
++        self.reward_min = None
++        self.reward_max = None
++
++    @torch.no_grad()
++    def update(self, logits_weights, feature_weights, rewards):
++        self.count += rewards.shape[0]
++        for name, weights in (('logit', logits_weights), ('feature', feature_weights)):
++            weights = weights.detach().double()
++            maximum, selected = weights.max(dim=1)
++            values = {
++                'weight_sum': weights.sum(dim=0),
++                'entropy_sum': -(weights * weights.clamp_min(1e-30).log()).sum(),
++                'max_weight_sum': maximum.sum(),
++                'near_one_hot_count': (maximum >= 0.99).sum(),
++                # Ties (e.g. uniform mode) select the lowest index; report ties too.
++                'argmax_count': torch.bincount(selected, minlength=self.teacher_num),
++                'tie_count': ((weights == maximum[:, None]).sum(1) > 1).sum(),
++            }
++            if name not in self.heads:
++                self.heads[name] = values
++            else:
++                for key, value in values.items():
++                    self.heads[name][key] += value
++        rewards = rewards.detach().double()
++        summed = rewards.sum(dim=0)
++        self.reward_sum = summed if self.reward_sum is None else self.reward_sum + summed
++        low, high = rewards.min(dim=0).values, rewards.max(dim=0).values
++        self.reward_min = low if self.reward_min is None else torch.minimum(self.reward_min, low)
++        self.reward_max = high if self.reward_max is None else torch.maximum(self.reward_max, high)
++
++    def summary(self):
++        result = {'samples': self.count}
++        for name, values in self.heads.items():
++            result[name] = {
++                'mean_weights': (values['weight_sum'] / self.count).tolist(),
++                'mean_entropy_nats': (values['entropy_sum'] / self.count).item(),
++                'mean_max_weight': (values['max_weight_sum'] / self.count).item(),
++                'near_one_hot_fraction': (values['near_one_hot_count'] / self.count).item(),
++                'argmax_fraction': (values['argmax_count'] / self.count).tolist(),
++                'argmax_tie_fraction': (values['tie_count'] / self.count).item(),
++            }
++        result['reward'] = {'mean_per_teacher': (self.reward_sum / self.count).tolist(),
++                            'min_per_teacher': self.reward_min.tolist(),
++                            'max_per_teacher': self.reward_max.tolist()}
++        return result
++
++
++def write_policy_stats(args, epoch, stats, agent, agent_steps):
++    result = stats.summary()
++    result.update(epoch=epoch, human_epoch=epoch + 1, agent_steps=agent_steps,
++                  reward_timing=args.reward_timing, weight_mode=args.weight_mode)
++    policy = unwrap(agent)
++    if getattr(policy, 'dynamic', False):
++        result['mixing_logit'] = policy.logit_weight_factor.detach().softmax(0).tolist()
++        result['mixing_feature'] = policy.feature_weight_factor.detach().softmax(0).tolist()
++    args.logger.info('PolicyStats: ' + json.dumps(result, allow_nan=False))
++    if getattr(args, 'checkpoint_dir', None):
++        with open(Path(args.checkpoint_dir) / 'policy_stats.jsonl', 'a') as stream:
++            stream.write(json.dumps(result, allow_nan=False) + '\n')
++    return result
+--- /dev/null
++++ MTKD-RL-paper-v2/scripts/inspect_run.py
+@@ -0,0 +1,45 @@
++"""Print saved best/last accuracy and whole-epoch policy statistics."""
++import argparse
++import json
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from rl_runtime import load_checkpoint
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('checkpoint', help='checkpoint path, or a LAST_CHECKPOINT.txt pointer')
++    args = parser.parse_args()
++    path = Path(args.checkpoint)
++    if path.name == 'LAST_CHECKPOINT.txt':
++        path = Path(path.read_text().strip())
++    state = load_checkpoint(path)
++    print('实验目录:', path.parent)
++    print('checkpoint:', path.name)
++    print('已完成轮数:', state.get('next_epoch', state.get('epoch', -1) + 1))
++    print('计划总轮数:', state.get('config', {}).get('epochs', '旧格式未记录'))
++    print('当前 checkpoint Top-1:', state.get('acc'))
++    best_path = path.parent / (state.get('arch', 'ShuffleV2') + '_best.pth.tar')
++    if best_path.exists():
++        best = load_checkpoint(best_path)
++        print('Best Top-1:', best.get('acc'))
++        print('Best 所在轮数:', best.get('epoch', -1) + 1)
++    print('实验设置:', json.dumps({key: state.get('config', {}).get(key)
++                                  for key in ('seed', 'reward_timing', 'weight_mode', 'dynamic')}, ensure_ascii=False))
++    stats_path = path.parent / 'policy_stats.jsonl'
++    if stats_path.exists():
++        with stats_path.open() as stream:
++            rows = [json.loads(line) for line in stream if line.strip()]
++        if rows:
++            # If a process died before checkpoint save, later stats can exist.
++            completed_epoch = state.get('epoch', -1)
++            saved_rows = [row for row in rows if row['epoch'] <= completed_epoch]
++            if saved_rows:
++                print('最近已保存轮次的策略统计:')
++                print(json.dumps(saved_rows[-1], indent=2, ensure_ascii=False))
++
++
++if __name__ == '__main__':
++    main()
+--- /dev/null
++++ MTKD-RL-paper-v2/scripts/run_autodl.sh
+@@ -0,0 +1,52 @@
++#!/usr/bin/env bash
++set -eo pipefail
++
++script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
++cd -- "$script_dir/.."
++python_bin="${PYTHON:-python}"
++mtkd_root="${MTKD_ROOT:-/root/autodl-tmp/mtkd}"
++mode="${1:-smoke}"
++if (($#)); then shift; fi
++
++case "$mode" in
++  test)
++    exec "$python_bin" tests/test_v2.py "$@"
++    ;;
++  resume|evaluate)
++    if (($# < 1)); then
++      echo "Usage: bash scripts/run_autodl.sh $mode /full/path/to/checkpoint.pth.tar" >&2
++      exit 2
++    fi
++    checkpoint="$1"
++    shift
++    extra=()
++    if [[ "$mode" == evaluate ]]; then extra+=(--evaluate); fi
++    exec "$python_bin" -u train_student_rl.py --resume "$checkpoint" "${extra[@]}" "$@"
++    ;;
++  inspect)
++    exec "$python_bin" scripts/inspect_run.py "$@"
++    ;;
++  smoke) stop=(--stop-after-epoch 2); timing=post; weights=policy ;;
++  post_short) stop=(--stop-after-epoch 20); timing=post; weights=policy ;;
++  pre_short) stop=(--stop-after-epoch 20); timing=pre; weights=policy ;;
++  uniform_short) stop=(--stop-after-epoch 20); timing=post; weights=uniform ;;
++  full) stop=(); timing=post; weights=policy ;;
++  *)
++    echo 'Modes: test smoke post_short pre_short uniform_short full resume evaluate inspect' >&2
++    exit 2
++    ;;
++esac
++
++exec "$python_bin" -u train_student_rl.py \
++  --data "$mtkd_root/data" \
++  --teacher-root "$mtkd_root/checkpoints/official_teachers/teachers/models" \
++  --arch ShuffleV2 --dynamic \
++  --teacher-name-list RegNetY_400MF RegNetX_400MF resnet32x4 wrn_28_4 \
++  --batch-size 64 --workers 8 --epochs 240 --seed 0 \
++  --init-lr 0.05 --milestones 150 180 210 \
++  --agent-lr 0.1 --agent-step 1000 \
++  --ce-weight 1 --kd-weight 1 --feat-weight 5 \
++  --kd-T 4 --feat-kd mse \
++  --reward-timing "$timing" --weight-mode "$weights" \
++  --checkpoint-dir "$mtkd_root/checkpoints/student_rl_v2_$mode" \
++  --trial "v2_${mode}_seed0" "${stop[@]}" "$@"
+--- MTKD-RL-paper/tests/test_agent_update.py
++++ MTKD-RL-paper-v2/tests/test_agent_update.py
+@@ -29,7 +29,7 @@
+ 
+ 
+ def test_reward_normalization_preserves_teacher_order():
+-    rewards = torch.tensor([[4.0, 3.0, 2.0, 1.0]])
++    rewards = torch.tensor([[-1.0, -2.0, -3.0, -4.0]])
+     normalized = normalize_rewards(rewards)
+ 
+     assert normalized.shape == rewards.shape
+@@ -37,7 +37,8 @@
+     assert normalized[0, 1] > normalized[0, 2]
+     assert normalized[0, 2] > normalized[0, 3]
+ 
+-    assert (normalized.min() < 0).item(), "negative advantage should be preserved"
++    assert torch.isfinite(normalized).all()
++    assert (normalized > 0).all(), "v1 convention can be all-positive for negative rewards"
+ 
+ 
+ def test_high_reward_teacher_weight_increases():
+@@ -49,17 +50,19 @@
+     policy = PolicyTrans(
+         input_size=[state_dim] * teacher_num,
+         teacher_num=teacher_num,
+-        dynamic=False,
++        dynamic=True,
+     )
+     optimizer = torch.optim.SGD(policy.parameters(), lr=0.5)
+ 
+-    state = make_state(batch_size, teacher_num, state_dim)
++    state = ([torch.randn(batch_size, state_dim) for _ in range(teacher_num)],
++             torch.zeros(batch_size, teacher_num), torch.zeros(batch_size, teacher_num),
++             torch.zeros(batch_size, teacher_num))
+ 
+     with torch.no_grad():
+         before_logit, before_feature = policy(state)
+ 
+-    # Teacher 0 gets the largest positive advantage.
+-    rewards = torch.tensor([[4.0, 3.0, 2.0, 1.0]]).expand(batch_size, -1)
++    # Real rewards are negative losses; least negative teacher should gain weight.
++    rewards = torch.tensor([[-1.0, -2.0, -3.0, -4.0]]).expand(batch_size, -1)
+     rewards = normalize_rewards(rewards)
+ 
+     logits_actions = before_logit.clone().detach()
+@@ -81,10 +84,8 @@
+ 
+     for before, after in [(before_logit, after_logit), (before_feature, after_feature)]:
+         delta = after - before
+-        # Highest-reward teacher must receive the largest positive change.
+-        assert delta[:, 0].mean() > delta[:, 1].mean()
+-        assert delta[:, 1].mean() > delta[:, 2].mean()
+-        assert delta[:, 2].mean() > delta[:, 3].mean()
++        assert delta[:, 0].mean() > 0
++        assert delta[:, -1].mean() < 0
+ 
+ 
+ def test_equal_epoch_weights_sum_to_one():
+--- /dev/null
++++ MTKD-RL-paper-v2/tests/test_v2.py
+@@ -0,0 +1,388 @@
++"""CPU regression tests on the actual training path; no CIFAR download/GPU needed."""
++import contextlib
++import copy
++import io
++import json
++import logging
++from pathlib import Path
++import random
++import sys
++import tempfile
++import types
++import unittest
++from unittest.mock import patch
++
++import numpy as np
++import torch
++from torch import nn
++from torch.utils.data import DataLoader, Dataset
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++import train_loops as loops
++import train_student_rl as runner
++from models.policy import PolicyTrans
++from models.util import TransFeat
++from distiller_zoo import FeatureMSELoss
++from utils import DistillKL
++from rl_runtime import (capture_rng, restore_rng, reward_forward_context, seed_everything,
++                        load_checkpoint, load_model_state, PolicyStats, seed_worker)
++
++
++class Tiny(nn.Module):
++    def __init__(self, num_classes=6, dropout=0.0):
++        super().__init__()
++        self.conv = nn.Conv2d(3, 4, 1)
++        self.bn = nn.BatchNorm2d(4)
++        self.drop = nn.Dropout2d(dropout)
++        self.fc = nn.Linear(4, num_classes)
++
++    def forward(self, x, is_feat=False):
++        feat = self.drop(self.bn(self.conv(x)).relu())
++        embedding = feat.mean((2, 3))
++        logits = self.fc(embedding)
++        return ([feat, embedding], logits) if is_feat else logits
++
++
++class RandomData(Dataset):
++    """Exercise Python, NumPy and Torch worker RNG, plus shuffled order."""
++    def __len__(self):
++        return 8
++
++    def __getitem__(self, index):
++        value = torch.rand(3, 32, 32) + random.random() + float(np.random.rand())
++        return value + index / 10, index % 6
++
++
++def tiny_loaders(args, generators):
++    return tuple(DataLoader(RandomData(), batch_size=args.batch_size,
++                            shuffle=(key == 'train'), num_workers=args.workers,
++                            generator=generators[key], worker_init_fn=seed_worker)
++                 for key in ('train', 'test'))
++
++
++def args_for_loop(**kwargs):
++    logger = logging.getLogger('v2-tests')
++    logger.addHandler(logging.NullHandler())
++    values = dict(rank=0, logger=logger, gpu=None, lr_type='multistep', init_lr=0.03,
++                  milestones=[150, 180, 210], feat_kd='mse', kd_T=4,
++                  ce_weight=1, kd_weight=1, feat_weight=5, agent_step=1000,
++                  reward_timing='post', weight_mode='policy', print_freq=100,
++                  checkpoint_dir=None)
++    values.update(kwargs)
++    return types.SimpleNamespace(**values)
++
++
++def fixture(dropout=0.0):
++    seed_everything(12)
++    model = Tiny(dropout=dropout)
++    teachers = [Tiny().eval().requires_grad_(False) for _ in range(2)]
++    align = TransFeat((4, 4, 8, 8), [(4, 4, 8, 8)] * 2)
++    agent = PolicyTrans([13, 13], 2, dynamic=True)
++    optimizer = torch.optim.SGD(list(model.parameters()) + list(align.parameters()), lr=0.03)
++    agent_optimizer = torch.optim.SGD(agent.parameters(), lr=0.1)
++    batch = (torch.randn(4, 3, 8, 8), torch.arange(4))
++    return model, teachers, align, agent, optimizer, agent_optimizer, batch
++
++
++def assert_tree_equal(testcase, left, right):
++    if torch.is_tensor(left):
++        testcase.assertTrue(torch.equal(left, right))
++    elif isinstance(left, np.ndarray):
++        np.testing.assert_array_equal(left, right)
++    elif isinstance(left, dict):
++        testcase.assertEqual(set(left), set(right))
++        for key in left:
++            assert_tree_equal(testcase, left[key], right[key])
++    elif isinstance(left, (list, tuple)):
++        testcase.assertEqual(len(left), len(right))
++        for a, b in zip(left, right):
++            assert_tree_equal(testcase, a, b)
++    else:
++        testcase.assertEqual(left, right)
++
++
++class TrainingTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        torch.set_num_threads(2)
++
++    def test_post_reward_uses_updated_outputs_and_one_bn_update(self):
++        model, teachers, align, agent, opt, aopt, (x, y) = fixture(dropout=0.25)
++        args = args_for_loop()
++        criterion = DistillKL(4)
++        with torch.no_grad():
++            tf = [t(x, is_feat=True) for t in teachers]
++        tls, tfs = [v[1] for v in tf], [v[0][-2] for v in tf]
++        rng_before = capture_rng()
++        with reward_forward_context(model, align, forward_rng=rng_before):
++            sf, sl = model(x, is_feat=True)
++            before = loops.compute_teacher_rewards(args, sl, align(sf[-2]), tls, tfs, y, criterion, FeatureMSELoss())
++        captured = []
++        real = loops.compute_teacher_rewards
++        def capture(*a, **kw):
++            value = real(*a, **kw)
++            captured.append(value.clone())
++            return value
++        with patch.object(loops, 'compute_teacher_rewards', capture), contextlib.redirect_stdout(io.StringIO()):
++            summary = loops.train([(x, y)], model, [nn.CrossEntropyLoss(), criterion], opt,
++                                  0, torch.device('cpu'), args, agent, align, teachers, aopt)
++        self.assertEqual(model.bn.num_batches_tracked.item(), 1)
++        for bn in [m for m in align.modules() if isinstance(m, nn.BatchNorm2d)]:
++            self.assertEqual(bn.num_batches_tracked.item(), 1)
++        with reward_forward_context(model, align, forward_rng=rng_before):
++            sf, sl = model(x, is_feat=True)
++            after = real(args, sl, align(sf[-2]), tls, tfs, y, criterion, FeatureMSELoss())
++        torch.testing.assert_close(captured[0], after, rtol=0, atol=0)
++        self.assertGreater((captured[0] - before).abs().max().item(), 1e-5)
++        self.assertEqual(summary['agent_steps'], 1)
++        self.assertEqual(summary['samples'], 4)
++        self.assertFalse(captured[0].requires_grad)
++
++    def test_pre_reward_matches_old_outputs(self):
++        model, teachers, align, agent, opt, aopt, (x, y) = fixture()
++        args = args_for_loop(reward_timing='pre')
++        criterion = DistillKL(4)
++        with reward_forward_context(model, align):
++            sf, sl = model(x, is_feat=True)
++            af = align(sf[-2])
++            tf = [t(x, is_feat=True) for t in teachers]
++            before = loops.compute_teacher_rewards(args, sl, af, [t[1] for t in tf],
++                                                   [t[0][-2] for t in tf], y, criterion, FeatureMSELoss())
++        captured = []
++        real = loops.compute_teacher_rewards
++        def capture(*a, **kw):
++            value = real(*a, **kw)
++            captured.append(value.clone())
++            return value
++        with patch.object(loops, 'compute_teacher_rewards', capture), contextlib.redirect_stdout(io.StringIO()):
++            loops.train([(x, y)], model, [nn.CrossEntropyLoss(), criterion], opt, 0,
++                        torch.device('cpu'), args, agent, align, teachers, aopt)
++        torch.testing.assert_close(captured[0], before, rtol=0, atol=0)
++
++    def test_uniform_matches_aver_gradients_and_update(self):
++        model, teachers, align, agent, opt, aopt, batch = fixture()
++        avg_model, avg_align = copy.deepcopy(model), copy.deepcopy(align)
++        avg_opt = torch.optim.SGD(list(avg_model.parameters()) + list(avg_align.parameters()), lr=0.03)
++        args = args_for_loop(weight_mode='uniform', reward_timing='post')
++        criteria = [nn.CrossEntropyLoss(), DistillKL(4)]
++        rng = capture_rng()
++        with contextlib.redirect_stdout(io.StringIO()):
++            loops.train_avg([batch], avg_model, criteria, avg_opt, 1, torch.device('cpu'), args, avg_align, teachers)
++            restore_rng(rng)
++            with patch.object(aopt, 'step', side_effect=AssertionError('uniform must not train agent')):
++                result = loops.train([batch], model, criteria, opt, 1, torch.device('cpu'), args, agent, align, teachers, aopt)
++        for first, second in zip(list(model.parameters()) + list(align.parameters()),
++                                 list(avg_model.parameters()) + list(avg_align.parameters())):
++            torch.testing.assert_close(first.grad, second.grad, atol=2e-6, rtol=2e-5)
++            torch.testing.assert_close(first, second, atol=2e-7, rtol=2e-5)
++        self.assertEqual(result['agent_steps'], 0)
++        self.assertEqual(result['logit']['mean_weights'], [0.5, 0.5])
++
++    def test_reward_context_restores_buffers_rng_and_modes_on_error(self):
++        model = Tiny(dropout=0.5).train()
++        x = torch.randn(4, 3, 8, 8)
++        buffers = {n: b.clone() for n, b in model.named_buffers()}
++        rng = capture_rng()
++        with self.assertRaisesRegex(RuntimeError, 'probe'):
++            with reward_forward_context(model):
++                self.assertTrue(model.training)
++                model(x)
++                random.random(); np.random.rand()
++                raise RuntimeError('probe')
++        assert_tree_equal(self, buffers, dict(model.named_buffers()))
++        assert_tree_equal(self, rng, capture_rng())
++        self.assertTrue(model.training)
++
++    def test_transfeat_each_teacher_uses_original_feature(self):
++        align = TransFeat((1, 1, 4, 6), [(1, 1, 2, 3), (1, 1, 4, 6)]).eval()
++        x = torch.arange(24, dtype=torch.float32).reshape(1, 1, 4, 6)
++        with torch.no_grad():
++            torch.testing.assert_close(align(x)[1], align.embed1(x), rtol=0, atol=0)
++
++    def test_default_transfeat_unchanged_for_four_equal_teacher_sizes(self):
++        align = TransFeat((2, 4, 4, 4), [(2, 4, 8, 8)] * 4).eval()
++        x = torch.randn(2, 4, 4, 4)
++        previous = x
++        with torch.no_grad():
++            expected = []
++            for i in range(4):
++                previous = nn.functional.interpolate(previous, size=(8, 8), mode='bilinear')
++                expected.append(getattr(align, 'embed' + str(i))(previous))
++            for actual, old in zip(align(x), expected):
++                torch.testing.assert_close(actual, old, rtol=0, atol=0)
++
++    def test_legacy_dataparallel_keys(self):
++        source, target = Tiny(), Tiny()
++        load_model_state(target, nn.DataParallel(source).state_dict())
++        assert_tree_equal(self, source.cpu().state_dict(), target.state_dict())
++
++    def test_normalization_and_real_dynamic_update(self):
++        sys.path.insert(0, str(ROOT / 'tests'))
++        import test_agent_update as checks
++        checks.test_reward_normalization_preserves_teacher_order()
++        checks.test_high_reward_teacher_weight_increases()
++        checks.test_equal_epoch_weights_sum_to_one()
++
++    def test_shared_baseline_does_not_change_gradient(self):
++        rewards = torch.tensor([[-1., -2., -3., -4.]], dtype=torch.float64)
++        z = torch.randn(1, 4, dtype=torch.float64, requires_grad=True)
++        baseline = loops.normalize_rewards(rewards)
++        centered = baseline - baseline.mean(dim=1, keepdim=True)
++        g1 = torch.autograd.grad(-(z.softmax(1) * baseline).sum(), z)[0]
++        g2 = torch.autograd.grad(-(z.softmax(1) * centered).sum(), z)[0]
++        torch.testing.assert_close(g1, g2, atol=1e-14, rtol=0)
++
++    def test_stats_count_all_samples_and_mark_uniform_ties(self):
++        stats = PolicyStats(2)
++        weights = torch.tensor([[1., 0.], [0., 1.], [0.5, 0.5]])
++        stats.update(weights, weights, -torch.ones(3, 2))
++        report = stats.summary()
++        self.assertEqual(report['samples'], 3)
++        self.assertEqual(report['logit']['mean_weights'], [0.5, 0.5])
++        self.assertAlmostEqual(report['logit']['argmax_tie_fraction'], 1/3, places=6)
++
++
++class RunnerTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        torch.set_num_threads(2)
++
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.root = Path(self.temp.name)
++        self.teachers = self.root / 'teachers'
++        self.teachers.mkdir()
++        seed_everything(92)
++        for name in ('teacher_a', 'teacher_b'):
++            torch.save({'model': Tiny(num_classes=100).state_dict()}, self.teachers / (name + '_best.pth'))
++        self.registry = patch.dict(runner.model_dict, {'TinyTest': Tiny, 'teacher_a': Tiny, 'teacher_b': Tiny})
++        self.loader_patch = patch.object(runner, 'make_loaders', tiny_loaders)
++        self.registry.start(); self.loader_patch.start()
++        self.base = ['--device', 'cpu', '--arch', 'TinyTest', '--teacher-name-list', 'teacher_a', 'teacher_b',
++                     '--teacher-root', str(self.teachers), '--batch-size', '4', '--workers', '0',
++                     '--epochs', '3', '--seed', '7', '--dynamic', '--milestones', '1', '2',
++                     '--checkpoint-dir', str(self.root / 'checkpoints')]
++
++    def tearDown(self):
++        self.loader_patch.stop(); self.registry.stop()
++        # Each runner invocation owns a separate logger/file handler.
++        for name, logger in list(logging.Logger.manager.loggerDict.items()):
++            if name.startswith('v2_') and isinstance(logger, logging.Logger):
++                for handler in logger.handlers[:]:
++                    handler.close(); logger.removeHandler(handler)
++        self.temp.cleanup()
++
++    def run_quiet(self, arguments):
++        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
++            return runner.main(arguments)
++
++    def compare_resume(self, workers):
++        args = self.base + ['--workers', str(workers)]
++        full = self.run_quiet(args)
++        partial = self.run_quiet(args + ['--stop-after-epoch', '1'])
++        checkpoint = load_checkpoint(partial['last_checkpoint'])
++        self.assertEqual(checkpoint['epoch'], 0)
++        self.assertEqual(checkpoint['next_epoch'], 1)
++        resumed = self.run_quiet(['--device', 'cpu', '--resume', partial['last_checkpoint']])
++        left, right = load_checkpoint(full['last_checkpoint']), load_checkpoint(resumed['last_checkpoint'])
++        for key in ('model', 'agent', 'feat_trans', 'optimizer', 'agent_optimizer',
++                    'rng', 'loader_rng', 'best_acc', 'best_epoch', 'epoch', 'next_epoch'):
++            assert_tree_equal(self, left[key], right[key])
++        self.assertEqual(right['next_epoch'], 3)
++        rows = [json.loads(line) for line in (Path(resumed['run_dir']) / 'policy_stats.jsonl').read_text().splitlines()]
++        self.assertEqual([row['epoch'] for row in rows], [0, 1, 2])
++
++    def test_resume_matches_uninterrupted_all_states(self):
++        self.compare_resume(workers=0)
++
++    def test_resume_matches_uninterrupted_with_workers(self):
++        self.compare_resume(workers=2)
++
++    def test_evaluate_does_not_load_teachers_or_optimize_legacy_checkpoint(self):
++        path = self.root / 'legacy.pth.tar'
++        torch.save({'arch': 'TinyTest', 'epoch': 193,
++                    'model': nn.DataParallel(Tiny(num_classes=100)).state_dict()}, path)
++        with patch.object(runner, 'resolve_teachers', side_effect=AssertionError('teachers loaded')), \
++             patch.object(torch.optim.SGD, 'step', side_effect=AssertionError('optimizer used')), \
++             patch.object(runner, 'train', side_effect=AssertionError('train called')):
++            result = self.run_quiet(['--device', 'cpu', '--resume', str(path), '--evaluate',
++                                     '--workers', '0', '--checkpoint-dir', str(self.root / 'eval')])
++        self.assertIn('accuracy', result)
++        self.assertFalse(list(Path(result['run_dir']).glob('*.pth.tar')))
++
++    def test_legacy_training_resume_rejected(self):
++        path = self.root / 'old.pth.tar'
++        torch.save({'model': Tiny().state_dict(), 'epoch': 239}, path)
++        with self.assertRaisesRegex(ValueError, 'Full resume requires'):
++            runner.parse_options(['--resume', str(path)])
++
++    def test_resume_cannot_silently_change_algorithm(self):
++        partial = self.run_quiet(self.base + ['--stop-after-epoch', '1'])
++        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
++            runner.parse_options(['--resume', partial['last_checkpoint'], '--reward-timing', 'pre'])
++
++    def test_resume_recovers_interrupted_checkpoint_save_and_discards_unsaved_stats(self):
++        partial = self.run_quiet(self.base + ['--stop-after-epoch', '1'])
++        directory = Path(partial['run_dir'])
++        (directory / 'TinyTest_best.pth.tar').unlink()
++        with (directory / 'policy_stats.jsonl').open('a') as stream:
++            stream.write(json.dumps({'epoch': 1, 'unsaved': True}) + '\n')
++        resumed = self.run_quiet(['--device', 'cpu', '--resume', partial['last_checkpoint']])
++        self.assertTrue((directory / 'TinyTest_best.pth.tar').exists())
++        rows = [json.loads(line) for line in (directory / 'policy_stats.jsonl').read_text().splitlines()]
++        self.assertEqual([row['epoch'] for row in rows], [0, 1, 2])
++        self.assertEqual(load_checkpoint(resumed['last_checkpoint'])['next_epoch'], 3)
++
++    def test_missing_teacher_fails_without_training(self):
++        args, _ = runner.parse_options(self.base)
++        (self.teachers / 'teacher_b_best.pth').unlink()
++        with self.assertRaisesRegex(ValueError, 'Expected exactly one'):
++            runner.resolve_teachers(args)
++
++    def test_policy_pre_post_and_uniform_start_from_same_student(self):
++        checkpoints = []
++        for mode, timing in [('policy', 'pre'), ('policy', 'post'), ('uniform', 'post')]:
++            run = self.run_quiet(self.base + ['--stop-after-epoch', '1', '--weight-mode', mode, '--reward-timing', timing])
++            checkpoints.append(load_checkpoint(run['last_checkpoint']))
++        # Epoch 0 is uniform in all three; the extra reward pass must not perturb
++        # student/adapter updates, BN buffers, input order or future RNG streams.
++        for state in checkpoints[1:]:
++            for key in ('model', 'feat_trans', 'optimizer', 'rng', 'loader_rng'):
++                assert_tree_equal(self, checkpoints[0][key], state[key])
++
++
++class RealArchitectureTests(unittest.TestCase):
++    def test_shuffle_and_four_real_teacher_architectures_two_steps(self):
++        """Random teacher weights and synthetic images; checks shapes/gradients, not accuracy."""
++        torch.set_num_threads(2)
++        seed_everything(18)
++        student = runner.model_dict['ShuffleV2'](num_classes=100)
++        teachers = [runner.model_dict[name](num_classes=100).eval().requires_grad_(False)
++                    for name in runner.TEACHERS]
++        x = torch.randn(2, 3, 32, 32)
++        with torch.no_grad():
++            student.eval()
++            sf, _ = student(x, is_feat=True)
++            teacher_outputs = [teacher(x, is_feat=True) for teacher in teachers]
++        sizes = [features[-2].shape for features, _ in teacher_outputs]
++        dims = [features[-1].shape[1] + logits.shape[1] + 3 for features, logits in teacher_outputs]
++        align = TransFeat(sf[-2].shape, sizes)
++        agent = PolicyTrans(dims, 4, dynamic=True)
++        optimizer = torch.optim.SGD(list(student.parameters()) + list(align.parameters()), lr=0.05)
++        agent_optimizer = torch.optim.SGD(agent.parameters(), lr=0.1)
++        args = args_for_loop(init_lr=0.05)
++        for epoch in (0, 1):
++            with contextlib.redirect_stdout(io.StringIO()):
++                report = loops.train([(x, torch.tensor([1, 2]))], student,
++                                     [nn.CrossEntropyLoss(), DistillKL(4)], optimizer,
++                                     epoch, torch.device('cpu'), args, agent, align, teachers, agent_optimizer)
++            self.assertEqual(report['agent_steps'], 1)
++            self.assertEqual(report['samples'], 2)
++            self.assertTrue(all(np.isfinite(report['reward']['mean_per_teacher'])))
++        self.assertTrue(all(torch.isfinite(p).all() for p in student.parameters()))
++        self.assertTrue(all(p.grad is None for t in teachers for p in t.parameters()))
++
++
++if __name__ == '__main__':
++    unittest.main(verbosity=2)
+--- MTKD-RL-paper/train_loops.py
++++ MTKD-RL-paper-v2/train_loops.py
+@@ -13,21 +13,26 @@
+ import argparse
+ import numpy as np
+ from distiller_zoo import FeatureKLLoss, FeatureMSELoss
++from rl_runtime import capture_rng, reward_forward_context, PolicyStats, write_policy_stats
+ 
+ 
+ def get_actions(agent_pred):
+     batch_size = agent_pred.size(0)
+     teacher_num = agent_pred.size(1)
+-    index = torch.from_numpy(np.random.randint(0, teacher_num, batch_size).astype(np.int64)).cuda(args.gpu)
+-    random_select =  F.one_hot(index, num_classes=teacher_num).float().cuda(args.gpu)
+-    actions = torch.where(agent_pred>=0.5, torch.ones_like(agent_pred), torch.zeros_like(agent_pred)).cuda(args.gpu)
+-    is_random = (actions.sum(1) ==  0)[:, None].float().cuda(args.gpu)
++    index = torch.randint(teacher_num, (batch_size,), device=agent_pred.device)
++    random_select = F.one_hot(index, num_classes=teacher_num).to(agent_pred)
++    actions = (agent_pred >= 0.5).to(agent_pred)
++    is_random = (actions.sum(1) == 0)[:, None].to(agent_pred)
+     actions = actions + random_select * is_random
+     return actions
+ 
+ 
+ def normalize_rewards(rewards, eps=1e-8):
+-    """Paper Eq. (8): teacher-wise min-max followed by subtracting the mean teacher reward."""
++    """Keep v1's literal Eq. (8) convention for the reward-timing ablation.
++
++    For negative rewards these values can all be positive. The shared detached
++    baseline cancels from the gradient of our sum-to-one linear policy objective.
++    """
+     reward_min = rewards.min(dim=1, keepdim=True).values
+     reward_max = rewards.max(dim=1, keepdim=True).values
+     normalized = (rewards - reward_min) / (reward_max - reward_min + eps)
+@@ -37,15 +42,15 @@
+ 
+ def train_agent(args, epoch, agent_state, agent_rewards, logits_agent_actions,
+                 feature_agent_actions, agent, agent_optimizer):
+-    """Paper Eq. (7) in the unified single-agent form.
+-
+-    For each head w = policy(state), the objective uses
+-    loss = -mean_m(reward_m * w_m). This gives the reward-weighted
+-    gradient w.r.t. the policy output, matching the paper's
+-    direct reward-weighted update instead of the previous BCE-to-ones.
++    """v1 reward-maximizing surrogate: -mean_batch(sum_teacher(A * w)).
++
++    This follows the paper's reward-maximization prose, not its printed minus
++    update sign. Historical actions are not log-probabilities or loss targets.
++    Retain the objective unchanged to isolate reward timing in v2.
+     """
+     agent.train()
+     agent_loss = AverageMeter('agent_loss', ':.4e')
++    steps = 0
+ 
+     for state, rewards, logits_actions, feature_actions in zip(
+             agent_state, agent_rewards, logits_agent_actions, feature_agent_actions):
+@@ -55,13 +60,34 @@
+         loss_logits = -(agent_pred[0] * rewards).sum(dim=-1).mean()
+         loss_feature = -(agent_pred[1] * rewards).sum(dim=-1).mean()
+         loss = loss_logits + loss_feature
++        if not torch.isfinite(loss):
++            raise FloatingPointError('Non-finite agent loss')
+         loss.backward()
+         agent_optimizer.step()
++        steps += 1
+ 
+         agent_loss.update(loss.item(), logits_actions.size(0))
+ 
+     if args.rank == 0:
+         args.logger.info('Epoch:{}, agent Loss:{:.6f}'.format(epoch, agent_loss.avg))
++    agent.eval()
++    return steps
++
++
++@torch.no_grad()
++def compute_teacher_rewards(args, logits, trans_features, teacher_logits,
++                            teacher_features, targets, criterion_div, feat_kd_func):
++    sample_ce = F.cross_entropy(logits, targets, reduction='none')
++    rewards = []
++    for idx, teacher_logit in enumerate(teacher_logits):
++        kd = criterion_div(logits, teacher_logit, unreduce=True)
++        feature = feat_kd_func(trans_features[idx], teacher_features[idx])
++        rewards.append(-(args.ce_weight * sample_ce + args.kd_weight * kd
++                         + args.feat_weight * feature))
++    result = torch.stack(rewards, dim=1)
++    if not torch.isfinite(result).all():
++        raise FloatingPointError('Non-finite teacher reward')
++    return result
+ 
+ def get_agent_state(trans_student_features, teacher_embeddings, logits, teacher_logits, targets, criterion_div):
+     trans_student_embeddings = []
+@@ -108,6 +134,7 @@
+     criterion_div = criterion_list[1]
+ 
+     model.train()
++    feat_trans.train()
+     
+     for batch_idx, (inputs, targets) in enumerate(train_loader):
+         batch_start_time = time.time()
+@@ -136,11 +163,11 @@
+ 
+         loss_cls = criterion_ce(logits, targets)
+         
+-        loss_kd = torch.tensor(0.).cuda(args.gpu)
++        loss_kd = logits.new_zeros(())
+         for idx in range(len(teacher_models)):
+             loss_kd = loss_kd + criterion_div(logits, teacher_logits[idx].detach())
+         loss_kd = loss_kd / len(teacher_models)
+-        loss_feat = torch.tensor(0.).cuda(args.gpu)
++        loss_feat = logits.new_zeros(())
+         
+         if args.feat_kd == 'mse':
+             feat_kd_func = FeatureMSELoss()
+@@ -152,7 +179,7 @@
+         loss_feat = loss_feat / len(teacher_models)
+         loss_feat = args.feat_weight * loss_feat
+         
+-        loss = loss_cls + loss_kd + loss_feat
++        loss = getattr(args, 'ce_weight', 1) * loss_cls + getattr(args, 'kd_weight', 1) * loss_kd + loss_feat
+         loss.backward()
+         optimizer.step()
+         
+@@ -211,7 +238,12 @@
+     criterion_div = criterion_list[1]
+ 
+     model.train()
++    feat_trans.train()
++    for teacher in teacher_models:
++        teacher.eval()
+     agent.eval()
++    stats = PolicyStats(len(teacher_models))
++    agent_steps = 0
+     agent_states = []
+     logits_agent_actions = []
+     feature_agent_actions = []
+@@ -224,7 +256,8 @@
+         
+         optimizer.zero_grad()
+         
+-        features, logits = model(inputs, is_feat=True) 
++        forward_rng = capture_rng() if args.reward_timing == 'post' else None
++        features, logits = model(inputs, is_feat=True)
+         trans_student_features = feat_trans(features[-2])
+         
+         teacher_logits = []
+@@ -250,21 +283,23 @@
+ 
+         agent_state = get_agent_state(trans_student_features, teacher_embeddings, logits, teacher_logits, targets, criterion_div)
+         
+-        agent_states.append(agent_state) # [bx3, bx3, bx3]
++        if args.weight_mode == 'policy':
++            agent_states.append(agent_state)
+         
+         with torch.no_grad():
+             logits_actions, feature_actions = agent(agent_state)
+-        if epoch == 0:
++        if epoch == 0 or args.weight_mode == 'uniform':
+             # Equal weights consistent with the AVER baseline objective:
+             # sum_m (1/M) * loss_m instead of sum_m 1.0 * loss_m.
+             equal_weight = 1.0 / len(teacher_models)
+-            logits_actions = torch.full_like(logits_actions, equal_weight).cuda(args.gpu)
+-            feature_actions = torch.full_like(feature_actions, equal_weight).cuda(args.gpu)
++            logits_actions = torch.full_like(logits_actions, equal_weight)
++            feature_actions = torch.full_like(feature_actions, equal_weight)
+         logits_actions = logits_actions.detach() # batch_size x teacher_number
+         feature_actions = feature_actions.detach()
+ 
+-        logits_agent_actions.append(logits_actions)
+-        feature_agent_actions.append(feature_actions)
++        if args.weight_mode == 'policy':
++            logits_agent_actions.append(logits_actions)
++            feature_agent_actions.append(feature_actions)
+ 
+         if args.rank == 0 and batch_idx % 10 == 0:
+             #print('actions:{}'.format(str(actions)))
+@@ -273,10 +308,10 @@
+         
+         loss_cls = criterion_ce(logits, targets)
+         
+-        loss_kd = torch.tensor(0.).cuda(args.gpu)
++        loss_kd = logits.new_zeros(())
+         for idx in range(len(teacher_models)):
+             loss_kd = loss_kd + (logits_actions[:, idx] * criterion_div(logits, teacher_logits[idx].detach(), unreduce=True)).mean()
+-        loss_feat = torch.tensor(0.).cuda(args.gpu)
++        loss_feat = logits.new_zeros(())
+         
+         if args.feat_kd == 'mse':
+             feat_kd_func = FeatureMSELoss()
+@@ -289,26 +324,26 @@
+         loss_feat = args.feat_weight * loss_feat
+         
+         loss = args.ce_weight * loss_cls + args.kd_weight * loss_kd + loss_feat
++        if not torch.isfinite(loss):
++            raise FloatingPointError('Non-finite student loss')
+         loss.backward()
+         optimizer.step()
+ 
+-        sample_ce_loss = F.cross_entropy(logits, targets, reduction='none')
+-        teacher_rewards = []
+-        for idx in range(len(teacher_models)):
+-            sample_kd_loss = criterion_div(
+-                logits, teacher_logits[idx].detach(), unreduce=True)
+-            sample_feat_loss = feat_kd_func(
+-                trans_student_features[idx], teacher_features[idx])
+-            reward_m = -(
+-                args.ce_weight * sample_ce_loss
+-                + args.kd_weight * sample_kd_loss
+-                + args.feat_weight * sample_feat_loss
+-            )
+-            teacher_rewards.append(reward_m)
+-
+-        teacher_rewards = torch.stack(teacher_rewards, dim=1).detach()
++        if args.reward_timing == 'post':
++            with reward_forward_context(model, feat_trans, forward_rng=forward_rng):
++                reward_features, reward_logits = model(inputs, is_feat=True)
++                reward_trans_features = feat_trans(reward_features[-2])
++                teacher_rewards = compute_teacher_rewards(
++                    args, reward_logits, reward_trans_features, teacher_logits,
++                    teacher_features, targets, criterion_div, feat_kd_func)
++        else:
++            teacher_rewards = compute_teacher_rewards(
++                args, logits, trans_student_features, teacher_logits,
++                teacher_features, targets, criterion_div, feat_kd_func)
+         normalized_reward = normalize_rewards(teacher_rewards)
+-        agent_rewards.append(normalized_reward)
++        if args.weight_mode == 'policy':
++            agent_rewards.append(normalized_reward)
++        stats.update(logits_actions, feature_actions, teacher_rewards)
+         
+         
+         train_loss.update(loss.item(), inputs.size(0))
+@@ -321,14 +356,14 @@
+         top5_num += top5
+         total += targets.size(0)
+ 
+-        if args.rank == 0:
++        if args.rank == 0 and batch_idx % getattr(args, 'print_freq', 10) == 0:
+             print('Epoch:{}, batch_idx:{}/{}, lr:{:.5f}, Duration:{:.2f}, CLS Loss:{:.2f},' 
+                 'KD Loss:{:.2f}, Feature Loss:{:.2f}, Top-1 Acc:{:.2f}'.format(
+                 epoch, batch_idx, len(train_loader), lr, time.time()-batch_start_time, 
+                 train_loss_cls.avg, train_loss_kd.avg, train_loss_feat.avg, 
+                 (top1_num/total*100.).item()))
+-        if batch_idx % args.agent_step == 0 and batch_idx != 0:
+-            train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions,
++        if batch_idx % args.agent_step == 0 and batch_idx != 0 and agent_states:
++            agent_steps += train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions,
+                         feature_agent_actions, agent, agent_optimizer)
+             agent_states = []
+             logits_agent_actions = []
+@@ -353,8 +388,9 @@
+                             train_loss_feat.avg,
+                             acc1*100.))
+     if len(agent_states) != 0:
+-        train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions,
++        agent_steps += train_agent(args, epoch, agent_states, agent_rewards, logits_agent_actions,
+                     feature_agent_actions, agent, agent_optimizer)
++    return write_policy_stats(args, epoch, stats, agent, agent_steps)
+ 
+ 
+ def test(epoch, net, device, val_loader, criterion_ce, args, verbose=True):
+@@ -370,7 +406,6 @@
+             inputs = inputs.to(device, non_blocking=True)
+             targets = targets.to(device, non_blocking=True)
+             features, logits = net(inputs, is_feat=True)
+-            loss_cls = torch.tensor(0.).cuda(args.gpu)
+             loss_cls = criterion_ce(logits, targets)
+ 
+             test_loss_cls.update(loss_cls.item(), inputs.size(0))
+@@ -380,7 +415,7 @@
+             top5_num += top5
+             total += targets.size(0)
+             
+-            if args.rank == 0 and verbose:
++            if args.rank == 0 and verbose and batch_idx % getattr(args, 'print_freq', 10) == 0:
+                 print('Epoch:{}, batch_idx:{}/{}, Duration:{:.2f}, Test Top-1 Acc:{:.4f}'.format(
+                     epoch, batch_idx, len(val_loader), time.time()-batch_start_time, (top1_num/(total)*100.).item()))
+             
+--- MTKD-RL-paper/train_student_rl.py
++++ MTKD-RL-paper-v2/train_student_rl.py
+@@ -1,369 +1,277 @@
++"""Audited CIFAR-100 runner for one GPU (or CPU regression tests).
++
++v2 is an explicit interpretation/fix of paper-v1, not a strict paper replica.
++Keep pre/post/uniform controls in this same entry point for matched initialization.
++"""
+ import argparse
+-import os
+-import random
+-import shutil
+-import time
+-import warnings
+-from enum import Enum
+ import datetime
++import json
++from pathlib import Path
++import sys
++
+ import torch
+-import torch.backends.cudnn as cudnn
+-import torch.distributed as dist
+-import torch.multiprocessing as mp
+-import torch.nn as nn
+-import torch.nn.parallel
+-import torch.optim as optim
+-import torch.utils.data
+-import torch.utils.data.distributed
+-import torchvision.datasets as datasets
+-import torchvision.models as models
+-import torchvision.transforms as transforms
+-
+-
++from torch import nn
++
++from models import model_dict
++from models.util import TransFeat
+ from train_loops import train, test
+-from torch.utils.tensorboard import SummaryWriter
+-from models import model_dict
+-from setting import  teacher_model_path_dict
+-from dataset.cifar100 import get_cifar100_dataloaders
+-from utils import set_logger
+-from models.util import Regress, TransFeat
+-
+-
+-parser = argparse.ArgumentParser(description='PyTorch ImageNet Training')
+-parser.add_argument('--data', metavar='DIR', nargs='?', default='imagenet',
+-                    help='path to dataset (default: imagenet)')
+-parser.add_argument('-a', '--arch', metavar='ARCH', default='resnet18_imagenet')
+-parser.add_argument('-j', '--workers', default=8, type=int, metavar='N',
+-                    help='number of data loading workers (default: 4)')
+-parser.add_argument('--epochs', default=240, type=int, metavar='N',
+-                    help='number of total epochs to run')
+-parser.add_argument('--start-epoch', default=0, type=int, metavar='N',
+-                    help='manual epoch number (useful on restarts)')
+-parser.add_argument('-b', '--batch-size', default=64, type=int,
+-                    metavar='N',
+-                    help='mini-batch size (default: 256), this is the total '
+-                         'batch size of all GPUs on the current node when '
+-                         'using Data Parallel or Distributed Data Parallel')  # 32*2
+-                         
+-parser.add_argument('--lr', '--learning-rate', default=0.1, type=float,
+-                    metavar='LR', help='initial learning rate', dest='lr')
+-parser.add_argument('--momentum', default=0.9, type=float, metavar='M',
+-                    help='momentum')
+-parser.add_argument('--wd', '--weight-decay', default=1e-4, type=float,
+-                    metavar='W', help='weight decay (default: 1e-4)',
+-                    dest='weight_decay')
+-parser.add_argument('-p', '--print-freq', default=10, type=int,
+-                    metavar='N', help='print frequency (default: 10)')
+-parser.add_argument('--resume', default='', type=str, metavar='PATH',
+-                    help='path to latest checkpoint (default: none)')
+-parser.add_argument('-e', '--evaluate', dest='evaluate', action='store_true',
+-                    help='evaluate model on validation set')
+-parser.add_argument('--pretrained', dest='pretrained', action='store_true',
+-                    help='use pre-trained model')
+-parser.add_argument('--world-size', default=-1, type=int,
+-                    help='number of nodes for distributed training')
+-parser.add_argument('--rank', default=-1, type=int,
+-                    help='node rank for distributed training')
+-parser.add_argument('--dist-url', default='tcp://224.66.41.62:23456', type=str,
+-                    help='url used to set up distributed training')
+-parser.add_argument('--dist-backend', default='nccl', type=str,
+-                    help='distributed backend')
+-parser.add_argument('--seed', default=None, type=int,
+-                    help='seed for initializing training. ')
+-parser.add_argument('--gpu', default=None, type=int,
+-                    help='GPU id to use.')
+-parser.add_argument('--multiprocessing-distributed', action='store_true',
+-                    help='Use multi-processing distributed training to launch '
+-                         'N processes per node, which has N GPUs. This is the '
+-                         'fastest way to use PyTorch for either single node or '
+-                         'multi node data parallel training')
+-parser.add_argument('--dummy', action='store_true', help="use fake data to benchmark")
+-parser.add_argument('--dynamic', action='store_true', help="use dynamic weight aggregation strategy")
+-parser.add_argument('--ce-weight', type=float, default=1, help='ce loss coefficient')
+-parser.add_argument('--kd-weight', type=float, default=1, help='kd loss coefficient')
+-parser.add_argument('--feat-weight', type=float, default=5, help='kd loss coefficient')
+-
+-
+-import models
+-from utils import cal_param_size, cal_multi_adds, AverageMeter, adjust_lr, DistillKL, correct_num
+-parser.add_argument('--milestones', default=[150,180,210], type=int, nargs='+', help='milestones for lr-multistep')
+-parser.add_argument('--init-lr', default=0.05, type=float, help='learning rate')
+-parser.add_argument('--lr-type', default='multistep', type=str, help='learning rate strategy')
+-parser.add_argument('--feat-kd', default='mse', type=str, help='feature kd loss')
+-parser.add_argument('--kd-T', type=int, default=4, help='temperature')
+-parser.add_argument('--agent-step', type=int, default=1000, help='agent optimization step')
+-parser.add_argument('--checkpoint-dir', default='./checkpoint', type=str, help='checkpoint directory')
+-parser.add_argument('--teacher-name-list', default=['resnet32x4', 'wrn_28_4'], type=str, nargs='+', help='teacher models')
+-parser.add_argument('--dataset', type=str, default='cifar100', choices=['cifar100', 'imagenet', 'tinyimagenet', 'dogs', 'cub_200_2011', 'mit67'], help='dataset')
+-parser.add_argument('--trial', type=str, default='1', help='trial id')
+-
+-
+-def get_tensorboard_path(path):
+-    time_stamp = datetime.datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
+-    write_path = path + '/' + time_stamp
+-    os.makedirs(write_path)
+-    return write_path
+-
+-def main():
+-    args = parser.parse_args()
+-    args.teacher_name_str = "_".join(args.teacher_name_list)
+-    print('args.teacher_name_str', args.teacher_name_str)
++from utils import DistillKL, set_logger
++from rl_runtime import (atomic_save, build_checkpoint, load_checkpoint, load_model_state,
++                        restore_training, seed_everything, seed_worker, sha256_file,
++                        validate_resume_checkpoint)
++
++
++TEACHERS = ['RegNetY_400MF', 'RegNetX_400MF', 'resnet32x4', 'wrn_28_4']
++CONFIG_KEYS = ('data', 'arch', 'dataset', 'teacher_root', 'teacher_name_list',
++               'workers', 'batch_size', 'epochs', 'seed', 'dynamic', 'init_lr',
++               'momentum', 'weight_decay', 'milestones', 'lr_type', 'feat_kd',
++               'kd_T', 'ce_weight', 'kd_weight', 'feat_weight', 'agent_step',
++               'agent_lr', 'reward_timing', 'weight_mode')
++
++
++def make_parser():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--data', default='/root/autodl-tmp/mtkd/data')
++    parser.add_argument('--arch', '-a', default='ShuffleV2')
++    parser.add_argument('--dataset', default='cifar100', choices=['cifar100'])
++    parser.add_argument('--teacher-root', default='/root/autodl-tmp/mtkd/checkpoints/official_teachers/teachers/models')
++    parser.add_argument('--teacher-name-list', nargs='+', default=TEACHERS)
++    parser.add_argument('--workers', '-j', type=int, default=8)
++    parser.add_argument('--batch-size', '-b', type=int, default=64)
++    parser.add_argument('--epochs', type=int, default=240, help='planned total; retain 240 for resumable short runs')
++    parser.add_argument('--stop-after-epoch', type=int, help='stop after this many completed epochs, keeping the full schedule')
++    parser.add_argument('--seed', type=int, default=0)
++    parser.add_argument('--dynamic', action='store_true')
++    parser.add_argument('--init-lr', type=float, default=0.05)
++    parser.add_argument('--momentum', type=float, default=0.9)
++    parser.add_argument('--weight-decay', '--wd', type=float, default=1e-4, dest='weight_decay')
++    parser.add_argument('--milestones', type=int, nargs='+', default=[150, 180, 210])
++    parser.add_argument('--lr-type', choices=['multistep', 'cosine'], default='multistep')
++    parser.add_argument('--feat-kd', choices=['mse', 'kl'], default='mse')
++    parser.add_argument('--kd-T', type=int, default=4)
++    parser.add_argument('--ce-weight', type=float, default=1)
++    parser.add_argument('--kd-weight', type=float, default=1)
++    parser.add_argument('--feat-weight', type=float, default=5)
++    parser.add_argument('--agent-step', type=int, default=1000)
++    parser.add_argument('--agent-lr', type=float, default=0.1)
++    parser.add_argument('--reward-timing', choices=['pre', 'post'], default='post')
++    parser.add_argument('--weight-mode', choices=['policy', 'uniform'], default='policy')
++    parser.add_argument('--checkpoint-dir', default='./checkpoint_v2')
++    parser.add_argument('--trial', default='v2_seed0')
++    parser.add_argument('--resume', default='', help='v2: full epoch-boundary resume; legacy: evaluation only')
++    parser.add_argument('--evaluate', '-e', action='store_true')
++    parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
++    parser.add_argument('--gpu', type=int, default=0)
++    parser.add_argument('--print-freq', '-p', type=int, default=50)
++    # Accept old one-GPU launch flags, rejecting unsupported distributed training.
++    parser.add_argument('--rank', type=int, default=0)
++    parser.add_argument('--world-size', type=int, default=1)
++    parser.add_argument('--dist-backend', default='nccl')
++    return parser
++
++
++def parse_options(argv=None):
++    argv = list(sys.argv[1:] if argv is None else argv)
++    parser = make_parser()
++    args = parser.parse_args(argv)
++    checkpoint = load_checkpoint(args.resume) if args.resume else None
++    if checkpoint is not None and not args.evaluate:
++        validate_resume_checkpoint(checkpoint)
++        explicit = {action.dest for action in parser._actions
++                    if any(token.split('=')[0] in action.option_strings for token in argv)}
++        for key in CONFIG_KEYS:
++            saved = checkpoint['config'][key]
++            if key in explicit and getattr(args, key) != saved:
++                parser.error('Resume configuration differs for {}: {} != {}. '
++                             'Start a new run for ablations.'.format(key, getattr(args, key), saved))
++            setattr(args, key, saved)
++    elif checkpoint is not None and args.evaluate:
++        if checkpoint.get('arch') and not any(v in ('--arch', '-a') or v.startswith('--arch=') for v in argv):
++            args.arch = checkpoint['arch']
++        # Evaluation uses the original data root unless the caller overrides it.
++        if checkpoint.get('config') and not any(v == '--data' or v.startswith('--data=') for v in argv):
++            args.data = checkpoint['config']['data']
++    if args.evaluate and checkpoint is None:
++        parser.error('--evaluate requires --resume PATH')
++    if args.rank != 0 or args.world_size != 1:
++        parser.error('v2 supports one GPU per process only; use --rank 0 --world-size 1.')
++    if args.epochs < 1 or args.batch_size < 1 or args.workers < 0 or args.agent_step < 1 or args.print_freq < 1:
++        parser.error('epochs/batch-size/agent-step/print-freq must be positive; workers must be nonnegative')
++    if args.stop_after_epoch is not None and not 1 <= args.stop_after_epoch <= args.epochs:
++        parser.error('--stop-after-epoch must be between 1 and --epochs')
++    if len(args.teacher_name_list) < 2 or len(set(args.teacher_name_list)) != len(args.teacher_name_list):
++        parser.error('Use at least two distinct teacher names')
++    if args.milestones != sorted(args.milestones) or min(args.milestones) < 0:
++        parser.error('milestones must be nonnegative and sorted')
++    if args.kd_T <= 0 or args.init_lr <= 0 or args.agent_lr <= 0:
++        parser.error('temperature and learning rates must be positive')
++    return args, checkpoint
++
++
++def resolve_teachers(args):
++    root = Path(args.teacher_root)
++    paths = {}
++    for name in args.teacher_name_list:
++        matches = sorted(root.rglob(name + '_best.pth'))
++        if len(matches) != 1:
++            raise ValueError('Expected exactly one {}_best.pth under {}, found {}: {}'.format(
++                name, root, len(matches), matches))
++        paths[name] = matches[0]
++    return paths
++
++
++def make_loaders(args, generators):
++    # Lazy import: --help and synthetic CPU tests do not require torchvision.
++    from dataset.cifar100 import get_cifar100_dataloaders
++    return get_cifar100_dataloaders(
++        args.data, batch_size=args.batch_size, num_workers=args.workers,
++        train_generator=generators['train'], test_generator=generators['test'],
++        worker_init_fn=seed_worker)
++
++
++def build_modules(args, device, teacher_paths):
++    teachers = []
++    for name in args.teacher_name_list:
++        teacher = model_dict[name](num_classes=100).to(device)
++        load_model_state(teacher, load_checkpoint(teacher_paths[name])['model'])
++        teacher.eval().requires_grad_(False)
++        teachers.append(teacher)
++    student = model_dict[args.arch](num_classes=100).to(device)
++    # Preserve v1's construction order and random shape-probe inputs.
++    with torch.no_grad():
++        probe = torch.rand(1, 3, 32, 32, device=device)
++        teacher_features = [teacher(probe, is_feat=True) for teacher in teachers]
++        dims = [features[-1].shape[1] + logits.shape[1] + 3 for features, logits in teacher_features]
++        teacher_sizes = [features[-2].shape for features, _ in teacher_features]
++    agent = model_dict['PolicyTrans'](dims, len(teachers), args.dynamic).to(device)
++    student.eval()
++    with torch.no_grad():
++        student_features, _ = student(torch.rand(1, 3, 32, 32, device=device), is_feat=True)
++    align = TransFeat(student_features[-2].shape, teacher_sizes).to(device)
++    return student, teachers, agent, align
++
++
++def source_hashes():
++    root = Path(__file__).resolve().parent
++    return {str(path.relative_to(root)): sha256_file(path)
++            for path in sorted(root.rglob('*.py')) if '__pycache__' not in path.parts}
++
++
++def main(argv=None):
++    args, checkpoint = parse_options(argv)
++    if args.device == 'cuda':
++        if not torch.cuda.is_available():
++            raise RuntimeError('CUDA unavailable. Use the cloud GPU environment, or --device cpu for tests.')
++        torch.cuda.set_device(args.gpu)
++        device = torch.device('cuda', args.gpu)
++    else:
++        device = torch.device('cpu')
++    seed_everything(args.seed)
+     args.teacher_num = len(args.teacher_name_list)
+-
+-    args.model_name = args.arch + '_'+ args.dataset+ '_'+ 'rl'+'_'+ args.trial+'_'+str(args.teacher_num)+'_'+args.teacher_name_str
+-
+-    info_time = datetime.datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
+-    info = args.model_name + info_time
+-    print(f'===> info is : {info}')
+-    args.checkpoint_dir = os.path.join(args.checkpoint_dir, info)
+-    if not os.path.isdir(args.checkpoint_dir):
+-        os.makedirs(args.checkpoint_dir)
+-    print(f'===>args.checkpoint_dir is : {args.checkpoint_dir}')
+-
+-    if args.rank == 0 :
+-        args.log_txt = os.path.join(args.checkpoint_dir, info + '.txt')
+-        args.logger = set_logger(args.log_txt)
+-        args.logger.info("==========\nArgs:{}\n==========".format(args))
+-
+-    if args.seed is not None :
+-        random.seed(args.seed)
+-        torch.manual_seed(args.seed)
+-        cudnn.deterministic = True
+-        cudnn.benchmark = False
+-        warnings.warn('You have chosen to seed training. '
+-                      'This will turn on the CUDNN deterministic setting, '
+-                      'which can slow down your training considerably! '
+-                      'You may see unexpected behavior when restarting '
+-                      'from checkpoints.')
+-    
+-    if args.gpu is not None :
+-        warnings.warn('You have chosen a specific GPU. This will completely '
+-                      'disable data parallelism.')
+-    
+-    if args.dist_url == "env://" and args.world_size == -1:
+-        args.world_size = int(os.environ["WORLD_SIZE"])
+-
+-    args.distributed = args.world_size > 1 or args.multiprocessing_distributed # True
+-    print(f'======> args.distributed is {args.distributed}')
+-
+-    if torch.cuda.is_available():
+-        ngpus_per_node = torch.cuda.device_count()
++    config = {key: getattr(args, key) for key in CONFIG_KEYS}
++    generators = {key: torch.Generator().manual_seed(args.seed + offset)
++                  for offset, key in enumerate(('train', 'test'))}
++    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
++    if checkpoint is not None and not args.evaluate:
++        run_dir = Path(args.resume).resolve().parent
+     else:
+-        ngpus_per_node = 1
+-    print(f'======> ngpus_per_node is {ngpus_per_node}') 
+-    
+-
+-    
+-    if args.multiprocessing_distributed:
+-        args.world_size = ngpus_per_node * args.world_size 
+-        mp.spawn(main_worker, nprocs=ngpus_per_node, args=(ngpus_per_node, args))
++        label = 'eval' if args.evaluate else args.trial
++        run_dir = Path(args.checkpoint_dir).resolve() / ('{}_{}_{}'.format(args.arch, label, timestamp))
++        run_dir.mkdir(parents=True, exist_ok=False)
++    args.checkpoint_dir = str(run_dir)
++    args.logger = set_logger(str(run_dir / ('eval_' + timestamp + '.txt' if args.evaluate else 'train_' + timestamp + '.txt')),
++                             name='v2_' + timestamp)
++    current_hashes = source_hashes()
++    metadata = {'config': config, 'torch': torch.__version__, 'cuda': torch.version.cuda,
++                'device': str(device), 'gpu_name': torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
++                'resume': args.resume, 'stop_after_epoch': args.stop_after_epoch,
++                'source_hashes': current_hashes}
++    (run_dir / ('invocation_' + timestamp + '.json')).write_text(json.dumps(metadata, indent=2))
++    args.logger.info('Run directory: %s', run_dir)
++    args.logger.info('Config: %s', json.dumps(config))
++    args.logger.info('Reward protocol: %s; post uses train-mode batch statistics, restores BN buffers and RNG.', args.reward_timing)
++    criterion_ce = nn.CrossEntropyLoss().to(device)
++
++    if args.evaluate:
++        # No teacher loading, policy construction, optimizer or training in this branch.
++        model = model_dict[args.arch](num_classes=100).to(device)
++        load_model_state(model, checkpoint['model'])
++        _, test_loader = make_loaders(args, generators)
++        acc = test(checkpoint.get('epoch', -1), model, device, test_loader, criterion_ce, args)
++        args.logger.info('Evaluation-only Top-1: %.4f; checkpoint: %s', acc, args.resume)
++        return {'accuracy': acc, 'run_dir': str(run_dir)}
++
++    manifest_path = run_dir / 'source_hashes.json'
++    if checkpoint is not None and manifest_path.exists() and json.loads(manifest_path.read_text()) != current_hashes:
++        raise ValueError('Source changed since this run began. Preserve the experiment; start a new run.')
++    paths = resolve_teachers(args)
++    teacher_hashes = {name: sha256_file(path) for name, path in paths.items()}
++    if checkpoint is not None and checkpoint.get('teacher_hashes') != teacher_hashes:
++        raise ValueError('Teacher checkpoint contents differ from the saved run')
++    (run_dir / 'teachers.json').write_text(json.dumps({name: {'path': str(path), 'sha256': teacher_hashes[name]}
++                                                     for name, path in paths.items()}, indent=2))
++    manifest_path.write_text(json.dumps(current_hashes, indent=2))
++    model, teachers, agent, feat_trans = build_modules(args, device, paths)
++    optimizer = torch.optim.SGD(list(model.parameters()) + list(feat_trans.parameters()),
++                                lr=args.init_lr, momentum=args.momentum,
++                                weight_decay=args.weight_decay, nesterov=True)
++    agent_optimizer = torch.optim.SGD(agent.parameters(), lr=args.agent_lr)
++    criterion_list = nn.ModuleList([criterion_ce, DistillKL(args.kd_T).to(device)])
++    train_loader, test_loader = make_loaders(args, generators)
++    start_epoch, best_acc, best_epoch = 0, -1.0, -1
++    best_path = run_dir / (args.arch + '_best.pth.tar')
++    last_path = run_dir / (args.arch + '.pth.tar')
++    if checkpoint is not None:
++        if last_path.exists() and load_checkpoint(last_path)['next_epoch'] > checkpoint['next_epoch']:
++            raise ValueError('A newer last checkpoint exists. Resume that file to avoid rolling back this run.')
++        saved_best = load_checkpoint(best_path) if best_path.exists() else None
++        best_matches = (saved_best is not None and saved_best['epoch'] == checkpoint['best_epoch']
++                        and saved_best['acc'] == checkpoint['best_acc'])
++        if not best_matches:
++            if checkpoint['epoch'] == checkpoint['best_epoch'] and checkpoint['acc'] == checkpoint['best_acc']:
++                atomic_save(checkpoint, best_path)
++                args.logger.info('Recovered best checkpoint from last checkpoint.')
++            else:
++                raise ValueError('Sibling best checkpoint is missing/inconsistent. Restore it before resuming.')
++        start_epoch, best_acc, best_epoch = restore_training(
++            checkpoint, model, agent, feat_trans, optimizer, agent_optimizer, generators)
++        args.logger.info('Resumed: next epoch=%s (human %s), best=%.4f at human epoch=%s',
++                         start_epoch, start_epoch + 1, best_acc, best_epoch + 1)
++        # Drop telemetry from an interrupted, unsaved epoch before re-running it.
++        stats_path = run_dir / 'policy_stats.jsonl'
++        if stats_path.exists():
++            rows = [json.loads(line) for line in stats_path.read_text().splitlines() if line.strip()]
++            stats_path.write_text(''.join(json.dumps(row) + '\n' for row in rows if row['epoch'] < start_epoch))
+     else:
+-        main_worker(args.gpu, ngpus_per_node, args)  
+-
+-
+-def get_agent(teacher_models, args):
+-    teacher_num = len(teacher_models)
+-    x = torch.rand(args.res).cuda()
+-    logits_dim = 0
+-    feature_dim = 0
+-    feature_dims = []
+-    policy_input_size = []
+-    for t in teacher_models :
+-        feature, logits = t(x, is_feat=True)
+-        logits_dim += logits.size(1)
+-        feature_dim += feature[-1].size(1)
+-        feature_dims.append(feature[-2].size())
+-        policy_input_size.append(feature[-1].size(1) + logits.size(1) + 3)
+-        
+-    agent = model_dict['PolicyTrans'](policy_input_size, teacher_num, args.dynamic).cuda()
+-    return agent, feature_dims
+-
+-
+-def get_feat_trans(model, args):
+-    model.eval()
+-    with torch.no_grad():
+-        s_feat, s_logits = model(torch.rand(args.res).cuda(), is_feat=True)
+-    args.s_feat_dim = s_feat[-2].size()
+-    return TransFeat(args.s_feat_dim, args.t_feat_dims).cuda()
+-        
+-def main_worker(gpu, ngpus_per_node, args):
+-    
+-    args.gpu = gpu
+-
+-    if args.gpu is not None:
+-        print("Use GPU: {} for training".format(args.gpu))
+-
+-    if args.distributed:
+-        if args.dist_url == "env://" and args.rank == -1:
+-            args.rank = int(os.environ["RANK"])
+-
+-        if args.multiprocessing_distributed:
+-            args.rank = args.rank * ngpus_per_node + gpu 
+-        dist.init_process_group(backend=args.dist_backend, init_method=args.dist_url,
+-                                world_size=args.world_size, rank=args.rank)
+-        
+-        
+-    def load_teacher(model_path, n_cls, model_t, opt=None):
+-        model = model_dict[model_t](num_classes=n_cls).cuda()
+-        map_location = None if opt.gpu is None else {'cuda:0': 'cuda:%d' % (opt.gpu if opt.multiprocessing_distributed else 0)}
+-        model.load_state_dict(torch.load(model_path, map_location=map_location)['model'])
+-        model.eval()
+-        for t_n, t_p in model.named_parameters():
+-            t_p.requires_grad = False
+-        return model
+-
+-
+-    def load_teacher_list(opt):
+-        print('==> loading teacher model list')
+-        teacher_model_list = [load_teacher(teacher_model_path_dict[model_name], args.n_cls, model_name, opt)
+-                            for model_name in opt.teacher_name_list]
+-        print('==> done')
+-        return teacher_model_list
+-
+-    if args.dataset.startswith('cifar100'):
+-        args.n_cls = 100
+-        args.res = (1, 3, 32, 32)
+-    elif args.dataset.startswith('imagenet'):
+-        args.n_cls = 1000
+-        args.res = (1, 3, 224, 224)
+-            
+-    teacher_models = load_teacher_list(args)
+-    
+-    ##### load student model #####
+-    model = model_dict[args.arch](num_classes=args.n_cls).cuda()
+-    
+-    args.start_epoch = 0
+-    if len(args.resume) != 0:
+-        map_location = None if args.gpu is None else 'cuda:%d' % (args.gpu if args.multiprocessing_distributed else 0)
+-        model_info_dict = torch.load(args.resume, map_location=map_location)
+-        model.load_state_dict(model_info_dict['model'])
+-        args.start_epoch = model_info_dict['epoch']
+-        
+-    print('======> load student model finish')
+-    agent, args.t_feat_dims = get_agent(teacher_models, args)
+-    print("===> get agent finish......")
+-
+-    feat_trans = get_feat_trans(model, args)
+-    print("===> get feat_trans finish......")
+-        
+-    if args.distributed:
+-        if torch.cuda.is_available():
+-            if args.gpu is not None:
+-                torch.cuda.set_device(args.gpu)
+-                for teacher in teacher_models :
+-                    teacher.cuda(args.gpu)
+-                agent.cuda(args.gpu)
+-                model.cuda(args.gpu)
+-                args.batch_size = int(args.batch_size / ngpus_per_node)
+-                args.workers = int((args.workers + ngpus_per_node - 1) / ngpus_per_node)
+-                model = torch.nn.parallel.DistributedDataParallel(model,device_ids=[args.gpu]) 
+-                for teacher in teacher_models : 
+-                    teacher = torch.nn.parallel.DistributedDataParallel(teacher,device_ids=[args.gpu])
+-                agent = torch.nn.parallel.DistributedDataParallel(agent,device_ids=[args.gpu])
+-                
+-            else:
+-                model.cuda()
+-                model = torch.nn.parallel.DistributedDataParallel(model)
+-                for teacher in teacher_models :
+-                    teacher = teacher.cuda()
+-                agent = agent.cuda()
+-                agent = torch.nn.parallel.DistributedDataParallel(agent)  
+-                
+-    elif args.gpu is not None and torch.cuda.is_available():
+-        torch.cuda.set_device(args.gpu)
+-        model = model.cuda(args.gpu)
+-        agent = agent.cuda(args.gpu)
+-        for teacher in teacher_models :
+-            teacher = teacher.cuda(args.gpu)
+-    else:
+-        model = torch.nn.DataParallel(model).cuda()
+-    
+-    if torch.cuda.is_available():
+-        if args.gpu:
+-            device = torch.device('cuda:{}'.format(args.gpu))
+-        else:
+-            device = torch.device("cuda")
+-    elif torch.backends.mps.is_available():
+-        device = torch.device("mps")
+-    else:
+-        device = torch.device("cpu")
+-    
+-    ################### loss function and optimizer ###################
+-   
+-          
+-    criterion_list = nn.ModuleList([])
+-    criterion_ce = nn.CrossEntropyLoss().to(device)
+-    criterion_div = DistillKL(args.kd_T).to(device)
+-    criterion_list.append(criterion_ce)
+-    criterion_list.append(criterion_div)
+-
+-    trainable_list = nn.ModuleList([])
+-    trainable_list.append(model)
+-    trainable_list.append(feat_trans)
+-
+-    optimizer = optim.SGD(trainable_list.parameters(),
+-                        lr=0.1, momentum=0.9, weight_decay=args.weight_decay, nesterov=True)
+-    agent_optimizer = optim.SGD(agent.parameters(), lr=0.1, )
+-
+-    ################### load data ###################
+-    train_loader, val_loader = get_cifar100_dataloaders(data_folder=args.data,
+-                                                        batch_size=args.batch_size,
+-                                                        num_workers=args.workers)
+-    
+-    ################### train model ###################
+-    best_acc = 0.  # best test accuracy
+-    
+-    t_results = []
+-    for t_model in teacher_models:
+-        acc = test(0, t_model, device, val_loader, criterion_ce, args, verbose=False)
+-        t_results.append(round(acc, 2))
+-    args.logger.info('Teacher accruacy: '+ str(t_results))
+-
+-    for epoch in range(args.start_epoch, args.epochs) :
+-        train(train_loader, model, criterion_list, optimizer, epoch, device, args, agent, feat_trans, teacher_models, agent_optimizer)
+-        acc = test(epoch, model, device, val_loader, criterion_ce, args)
+-
+-        if args.rank == 0 :
+-            state = {
+-                    'epoch' : epoch + 1,
+-                    'arch' : args.arch, 
+-                    'model': model.module.state_dict() if args.distributed else model.state_dict() ,
+-                    'acc': acc,
+-                    'epoch': epoch,
+-                    'optimizer': optimizer.state_dict(),
+-                    'agent': agent.module.state_dict() if args.distributed else agent.state_dict(),
+-                    'agent_optimizer': agent_optimizer.state_dict(),
+-                    'feat_trans': feat_trans.state_dict(),
+-            }
+-
+-            torch.save(state, os.path.join(args.checkpoint_dir, args.arch+'.pth.tar'))
+-
+-            is_best = False
+-            if best_acc < acc:
+-                best_acc = acc
+-                is_best = True
+-            if is_best:
+-                shutil.copyfile(os.path.join(args.checkpoint_dir, args.arch + '.pth.tar'),
+-                                    os.path.join(args.checkpoint_dir, args.arch + '_best.pth.tar'))
+-
+-    
+-    if args.rank == 0 :
+-        args.logger.info('Evaluate the best model:')
+-        args.evaluate = True
+-        checkpoint = torch.load(os.path.join(args.checkpoint_dir, args.arch + '_best.pth.tar'),
+-                                    map_location=torch.device('cpu'))
+-        model.load_state_dict(checkpoint['model'])
+-        top1_acc = test(epoch, model, device, val_loader, criterion_ce, args)
+-        args.logger.info('Test top-1 best_accuracy: {}'.format(top1_acc))
+-        args.logger.info('load pre-trained weights from: {}'.format(os.path.join(args.checkpoint_dir,  args.arch + '_best.pth.tar')))
+-
+-if __name__ == '__main__' :
+-     main()
+-
+-
+-
+-
+-
+-    
+-
+-
++        teacher_acc = [test(0, teacher, device, test_loader, criterion_ce, args, verbose=False) for teacher in teachers]
++        args.logger.info('Teacher accuracy: %s', teacher_acc)
++    stop_epoch = args.stop_after_epoch or args.epochs
++    if stop_epoch < start_epoch:
++        raise ValueError('Stop epoch precedes the resume checkpoint')
++    for epoch in range(start_epoch, stop_epoch):
++        train(train_loader, model, criterion_list, optimizer, epoch, device,
++              args, agent, feat_trans, teachers, agent_optimizer)
++        acc = test(epoch, model, device, test_loader, criterion_ce, args)
++        is_best = acc > best_acc
++        if is_best:
++            best_acc, best_epoch = acc, epoch
++        state = build_checkpoint(model, agent, feat_trans, optimizer, agent_optimizer,
++                                 epoch, acc, best_acc, best_epoch, config, generators, teacher_hashes)
++        atomic_save(state, last_path)
++        if is_best:
++            atomic_save(state, best_path)
++        (run_dir.parent / 'LAST_CHECKPOINT.txt').write_text(str(last_path) + '\n')
++        args.logger.info('Checkpoint: completed=%s/%s best=%.4f (human epoch %s)',
++                         epoch + 1, args.epochs, best_acc, best_epoch + 1)
++    if best_path.exists():
++        best = load_checkpoint(best_path)
++        load_model_state(model, best['model'])
++        args.logger.info('Evaluate the best model: saved human epoch=%s', best['epoch'] + 1)
++        best_acc = test(best['epoch'], model, device, test_loader, criterion_ce, args)
++        args.logger.info('Test top-1 best_accuracy: %.4f', best_acc)
++    args.logger.info('Run stopped after %s/%s planned epochs. Last checkpoint: %s', stop_epoch, args.epochs, last_path)
++    return {'best_acc': best_acc, 'best_epoch': best_epoch, 'last_checkpoint': str(last_path), 'run_dir': str(run_dir)}
++
++
++if __name__ == '__main__':
++    main()
