@@ -1,0 +1,102 @@
+{
+  "source_file_count": 25,
+  "source_hash_mismatches": [],
+  "arms": {
+    "A_code": {
+      "completed_epochs": 240,
+      "last_top1": 78.09,
+      "best_top1": 78.31,
+      "best_human_epoch": 206,
+      "teachers": [
+        "[79.21, 78.76, 79.09, 79.17]"
+      ]
+    },
+    "B_appendix": {
+      "completed_epochs": 240,
+      "last_top1": 77.73,
+      "best_top1": 78.04,
+      "best_human_epoch": 182,
+      "teachers": [
+        "[79.21, 78.76, 79.09, 79.17]"
+      ]
+    },
+    "historical": {
+      "completed_epochs": 240,
+      "last_top1": 78.09,
+      "best_top1": 78.38,
+      "best_human_epoch": 210,
+      "teachers": [
+        "[79.21, 78.76, 79.09, 79.17]"
+      ]
+    }
+  },
+  "config_differences": {
+    "milestones": [
+      [
+        150,
+        180,
+        210
+      ],
+      [
+        100,
+        150
+      ]
+    ],
+    "checkpoint_dir": [
+      "/root/autodl-tmp/mtkd/checkpoints/aver_lr_ab_seed0/A_code/ShuffleV2_cifar100_rl_lr_ab_A_code_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_403-12-2026_21-54-08",
+      "/root/autodl-tmp/mtkd/checkpoints/aver_lr_ab_seed0/B_appendix/ShuffleV2_cifar100_rl_lr_ab_B_appendix_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_404-12-2026_01-01-44"
+    ],
+    "trial": [
+      "lr_ab_A_code_seed0",
+      "lr_ab_B_appendix_seed0"
+    ],
+    "model_name": [
+      "ShuffleV2_cifar100_rl_lr_ab_A_code_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_4",
+      "ShuffleV2_cifar100_rl_lr_ab_B_appendix_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_4"
+    ],
+    "log_txt": [
+      "/root/autodl-tmp/mtkd/checkpoints/aver_lr_ab_seed0/A_code/ShuffleV2_cifar100_rl_lr_ab_A_code_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_403-12-2026_21-54-08/ShuffleV2_cifar100_rl_lr_ab_A_code_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_403-12-2026_21-54-08.txt",
+      "/root/autodl-tmp/mtkd/checkpoints/aver_lr_ab_seed0/B_appendix/ShuffleV2_cifar100_rl_lr_ab_B_appendix_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_404-12-2026_01-01-44/ShuffleV2_cifar100_rl_lr_ab_B_appendix_seed0_4_RegNetY_400MF_RegNetX_400MF_resnet32x4_wrn_28_404-12-2026_01-01-44.txt"
+    ]
+  },
+  "segments": {
+    "B_appendix_minus_A_first100": {
+      "mean": 0.22310000000000005,
+      "mean_absolute": 1.0743000000000005,
+      "max_absolute": 6.390000000000001,
+      "max_human_epoch": 54
+    },
+    "historical_minus_A_first100": {
+      "mean": 0.1485999999999997,
+      "mean_absolute": 1.2455999999999998,
+      "max_absolute": 6.910000000000011,
+      "max_human_epoch": 97
+    }
+  },
+  "batch_counts": {
+    "A_code": 187680,
+    "B_appendix": 187680
+  },
+  "first_rounded_batch_difference": {
+    "A": [
+      "0",
+      "2",
+      "782",
+      "0.05000",
+      "4.75",
+      "12.94",
+      "5.37",
+      "2.08"
+    ],
+    "B": [
+      "0",
+      "2",
+      "782",
+      "0.05000",
+      "4.76",
+      "12.94",
+      "5.37",
+      "2.08"
+    ]
+  }
+}
