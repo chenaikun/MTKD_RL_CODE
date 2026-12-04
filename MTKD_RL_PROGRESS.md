@@ -2,6 +2,33 @@
 
 更新时间：2026-12-03（Asia/Shanghai）
 
+## 2026-12-03 已准备：AVER 学习率 A/B 对照（待云端启动）
+
+用户已要求设计并进行实验。已准备独立工具包，不修改历史训练源码：
+
+```text
+本地：/Users/monkey/Documents/Codex/2026-11-29/yue/outputs/MTKD-AVER-LR-AB
+上传包：/Users/monkey/Documents/Codex/2026-11-29/yue/outputs/MTKD-AVER-LR-AB.tar.gz
+云端工具目录：/root/autodl-tmp/mtkd/MTKD-AVER-LR-AB
+云端结果目录：/root/autodl-tmp/mtkd/checkpoints/aver_lr_ab_seed0
+```
+
+执行设计：A_code 使用节点 150/180/210，B_appendix 使用 100/150；两组均初始 lr 0.05、每到节点乘 0.1、240 轮、seed 0，从头训练，先 A 后 B。B 是对附录歧义的明确解释，不称为作者真实配置。重新训练 A 用来控制当前源码和环境变化，历史 78.38% 保留参考。自动运行仅此两组，暂不追加 RL 或更多 seeds。
+
+工具从云端原 `MTKD-RL` 复制未修改的 AVER 源码，读取历史 AVER 日志中的全部入口参数和 setting.py 中同一组教师，记录源码/教师/数据哈希，两组只允许 milestones、trial、checkpoint_dir 不同。拒绝输入缺失、配置不符、重复启动或覆盖未完成实验。保留原 AVER 的模型选择协议；不切换到 v2 训练入口。旧 AVER 无完整续训能力，因此意外中断需另行处理，不能直接沿用 v2 的 resume 命令。
+
+启动命令（上传压缩包到 `/root/autodl-fs` 后在云端执行）：
+
+```bash
+tar -xzf /root/autodl-fs/MTKD-AVER-LR-AB.tar.gz -C /root/autodl-tmp/mtkd
+cd /root/autodl-tmp/mtkd/MTKD-AVER-LR-AB
+bash run.sh start
+```
+
+会自动建立后台 screen `avg-lr-ab`。`bash run.sh status` 查看状态；`bash run.sh results` 输出历史/A/B 的 Best、Last、最佳轮次及差值，保存 results.csv 和 curves.csv。预计总用时约 6–7 小时，实际以云端速度为准。
+
+本地四项流程测试及语法检查通过，包括合成训练器的双组端到端启动与汇总、最终 best 复测排除、错误日程拒绝、安全参数解析和源码修改检测。这些不验证 GPU/CIFAR 精度。**尚未直接连接云端或实际启动新训练**，等待用户执行启动命令后反馈。预先定义的结果解释见工具包 README.md。
+
 ## 2026-12-03 最新确认：v2 post 已完成 240 轮（优先阅读）
 
 依据用户贴出的 `inspect` 输出，已完成/计划轮数均为 240；最后 checkpoint Top-1 为 **77.59%**，Best Top-1 为 **77.92%**，最佳模型在人类计数的 **第 192 轮**。设置为 `seed=0`、`reward_timing=post`、`weight_mode=policy`、`dynamic=true`。这是结果确认日期，具体训练结束时间和最终最佳模型复测日志尚未提供。
@@ -24,6 +51,22 @@ v2 post 的 Best 比 v1 高 0.05 个百分点，比原始 RL 低 0.16 个百分�
 最佳模型文件为该目录的 `ShuffleV2_best.pth.tar`；`ShuffleV2.pth.tar` 是最后一轮模型。用户曾在第 32 轮中途主动中断普通 SSH 内的训练，随后以 `screen -dmS rl-v2-full ... resume` 重启；当前 checkpoint 已确认完成全部 240 轮。未直接连接云端核验文件。
 
 下一步先保留完整实验目录与源码，检查末期训练曲线和全样本教师权重统计，尤其关注第 20 轮已观察到的逐样本权重集中是否持续。暂不据此继续增加训练轮数、扩展其他学生或同时修改多个超参数。若要判定时序修复的最终影响，需要匹配的 v2 pre 完整对照；后续是否投入该实验，应结合研究主线与 GPU 预算决定。不能仅凭精度表把权重集中认定为下降原因。
+
+### 2026-12-03 补充核对：为什么本地 AVER 高于论文
+
+进一步核验官方源码：本地父仓库将 `MTKD-RL` 记录为 mode 160000 的 gitlink，指向 `4e2b62adb2bab0d3fde4118e19c4ac2fb8006991`；但当前可访问的本地 `MTKD-RL` 目录为空，且父仓库没有相应 `.gitmodules` 映射，不能以父仓库 git status 断言子目录源码未修改。已直接读取 `winycg/MTKD-RL` 在该 commit 的官方 `train_student_avg.py`、`train_student_rl.py`、`utils.py` 和 `train_loops.py`，确认 **官方发布源码本身就使用初始 lr=0.05、节点 150/180/210、每次乘 0.1**，与用户云端 AVER 日志一致；这一日程不是用户改错的证据。RL 的 agent 优化器另用固定 lr=0.1，学生训练循环的 adjust_lr 不作用于 agent。云端工作区是否存在其他修改仍需在云端检查 Git diff。A/B 实验应称“官方代码日程与附录解释日程的敏感性对照”，不能称为修复用户错误的日程。
+
+论文 Table 1 的 ShuffleNetv2 对应 AVER (KD+FitNet) 为 76.83±0.34%，AVER (KD) 为 75.77±0.18%；本地 AVER 同时使用 logit 和 feature 蒸馏，应对比前者。表注说明运行三次，本地目前只有 seed 0。
+
+已核对本地论文文本与 `MTKD-RL-annotated/train_student_avg.py`、`utils.py`：附录 A.2 写的学习率节点为 100/150；发布代码本地副本默认节点为 150/180/210，每到节点乘 0.1。附录原文还写了 “multiplied by 10”，方向存在疑似笔误，不能擅自称“在 100/150 除以 10”是作者实际设置。此差异在 12 月 1 日审计报告已记录；2026-12-03 用户补充的云端 AVER 日志已确认实际执行节点为 150/180/210。仅以学生结构、教师名称、总轮数相同，不能称完整训练协议一致。
+
+日志中 epoch 99/100/149 的 lr 均为 0.0500；epoch 150/179 为 0.0050；epoch 180/209 为 0.0005；epoch 210 打印为 0.0001。按已读代码每次乘 0.1 的公式，最后一段实际 lr 应为 0.00005，四位小数日志不足以显示该精度。日志 epoch 从 0 开始，节点 150/180/210 分别对应人类计数的第 151/181/211 轮。该结果确认协议差异，尚未量化其对 Top-1 的影响。
+
+本地教师为重新训练的权重，Top-1 为 79.20/78.78/79.09/79.16%，论文为 78.87/79.15/79.59/79.37%。三个本地教师的 Top-1 低于论文，因此不能简单归因为本地教师更强；教师权重不同是已知差异，其对蒸馏的净影响尚未量化。
+
+本地 AVER 的 best-last 差仅 0.29 个百分点，即使采用 last 78.09%，仍比论文均值高 1.26 个百分点，所以“只因选 best”不足以解释差距。单 seed 与三次运行统计的差异也不能直接作为 1.55 个百分点的已证实原因。
+
+下一步如需解释 1.55 个百分点的差距，可在保留原 AVER 的前提下，核实其完整启动配置，再做只改学习率节点为 100/150、每次乘 0.1 的 AVER 对照；这应标注为对附录疑似笔误的一种解释，而非已知作者真实配置。需要从头训练并写入独立目录，不能从已完成的 240 轮 checkpoint 续训来测试早期日程。当前尚未启动该实验。若转用该日程评估 RL，AVER 与 RL 都须匹配日程。不要为贴近论文数字而人为降低 AVER，也不要用论文较低的 AVER 替代本地基线计算 RL 增益。
 
 ## 2026-12-01 已交付：独立修复版 MTKD-RL-paper-v2（历史记录）
 
