@@ -8,7 +8,7 @@
 
 已得到可运行的 AVER 和原始 RL，以及两个修改版。原始 AVER best 78.38%，原始 RL 78.08%，v1 77.87%，v2 post 77.92%。截至当前，完整 RL 实验都没有超过本地 AVER。不能把 v2 的工程修复讲成已验证的精度创新。
 
-复现过程中发现了论文文字与发布实现的差异，以及本机原配置的可重复性问题。先后进行了学习率 A/B 和前 10 个 batch 的状态诊断。严格 A/B 已在云端启动，最新提供的日志只确认 A 组完成前两轮；尚无最终结果。
+复现过程中发现了论文文字与发布实现的差异，以及本机原配置的可重复性问题。先后进行了学习率 A/B 和前 10 个 batch 的状态诊断。严格 A/B 两组均已完成240轮：A Best/Last为78.44/78.40，B为78.19/77.96，前100轮测试精度最大差为0。用户已提供status，确认completed及prefix_verified_epochs=100，前100轮已记录状态最终核验通过。
 
 **可直接讲的约两分钟版本：**
 
@@ -18,7 +18,7 @@
 >
 > 核对发现，原代码把每个样本的集合损失转为一个共同回报，再用指向全 1 的 BCE 更新 softmax 权重；论文则描述教师级回报及奖励加权更新。我建立了独立 v1 对照，但 best 为 77.87%。进一步检查发现回报仍来自更新前的输出，因此 v2 增加了更新后的重新前向，并控制额外 BatchNorm 和随机状态副作用，同时补全续训、评估和策略统计。v2 post 完整训练是 77.92%，仍未超过 AVER。
 >
-> 另一个差异是发布代码使用 150/180/210 学习率节点，论文附录写 100/150。普通 A/B 得到 78.31% 和 78.04%，但两组在日程分叉前已不一致。短程哈希诊断确认原配置首次差异出现在第一批梯度，严格配置前十批一致。目前正在运行严格 A/B，并核对前 100 轮状态。后续先固定可信基线，再做同实现条件下的等权和策略对照，之后迁移到公开 RGB–红外检测数据。
+> 另一个差异是发布代码使用 150/180/210 学习率节点，论文附录写 100/150。普通 A/B 得到 78.31% 和 78.04%，但两组在日程分叉前已不一致。短程哈希诊断确认原配置首次差异出现在第一批梯度，严格配置前十批一致。严格 A/B 已得到78.44%和78.19%，前100轮测试精度一致；前100轮已记录状态核验也已通过。本次换日程的Best差为-0.25个百分点，两组仍明显高于论文AVER均值。后续先固定可信基线，再做同实现条件下的等权和策略对照，之后迁移到公开 RGB–红外检测数据。
 
 **2. 根目录每一项是什么**
 
@@ -32,7 +32,7 @@
 | `MTKD-RL-paper-v2/` | v1 的修复与受控对照入口，post/pre/uniform 三种设置 | 已完成 post 240 轮；pre 只确认 20 轮；uniform 有程序等价性测试，没有完整 240 轮成绩 |
 | `MTKD-AVER-LR-AB/` | 原版 AVER 学习率对照工具 | 不改原训练逻辑；从日志恢复配置、保存源码快照并运行 A/B，两组已完成 |
 | `MTKD-AVER-REPRO-CHECK/` | 前十批可重复性探针 | 原设置两次、严格设置两次；已经完成；不是新的完整精度实验 |
-| `MTKD-AVER-STRICT-AB/` | 严格设置下的学习率 A/B | 继承前次源码/教师/数据，新增状态记录；当前云端运行中 |
+| `MTKD-AVER-STRICT-AB/` | 严格设置下的学习率 A/B | 继承前次源码/教师/数据，新增状态记录；两组240轮完成，前100轮已记录状态最终核验通过 |
 | `MTKD-AVER-STRICT-AB.tar.gz` / `.sha256` | 上述工具的上传包与校验值 | 压缩包不是另一个实验或新的模型 |
 | `MTKD_RL_PROGRESS.md` | 历史进展和终端结果记录 | 有旧判断及后续更正，不宜只读其中某个历史段落 |
 | `Yang 等 - 2025 - …pdf`、`tmp/` | 本地论文及参考材料 | 本笔记公式页码按本地 11 页 PDF；不要混用其他版式页码 |
@@ -178,7 +178,8 @@ v2没有修改PolicyTrans结构、学生骨干、教师骨干、温度KD及特�
 | paper v2 post | 77.92 | 77.59 | 192 | 相对历史AVER -0.46个百分点；相对v1 +0.05不足以证明时序改善 |
 | A_code复跑 | 78.31 | 78.09 | 206 | 普通设置150/180/210 |
 | B_appendix | 78.04 | 77.73 | 182 | 普通设置100/150；Best相对A -0.27，Last -0.36 |
-| strict A/B | 待完成 | 待完成 | — | 只确认已启动及A前两轮日志，不填预计成绩 |
+| strict A_code | 78.44 | 78.40 | 212 | 150/180/210；前100轮测试精度与B一致 |
+| strict B_appendix | 78.19 | 77.96 | 225 | 100/150；Best相对A -0.25，Last -0.44；前100轮已记录状态核验通过 |
 
 20轮短程另列：v2 pre Best/Last均65.38；v2 post Best65.74、Last65.26。post的Best高0.36，而Last低0.12，不支持“post稳定提分”。pre未完整跑240轮，不能与post完整结果直接比较。
 
@@ -194,7 +195,7 @@ v2 post在第20轮统计到logit平均最大权重约0.9701，约81.294%样本�
 |---|---|---|---|
 | 普通LR A/B | 代码日程与附录解释日程是否影响AVER？ | [experiment.py:24](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-LR-AB/experiment.py:24)定义节点；[125](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-LR-AB/experiment.py:125)准备快照和参数；[204](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-LR-AB/experiment.py:204)验证文件；[99](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-LR-AB/experiment.py:99)正确提取Best/Last | 两组完成，但前100轮已不同，-0.27不能全部归于日程 |
 | 短程可重复性 | 同条件重复运行，最早在哪一步不同？ | [probe.py:69](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-REPRO-CHECK/probe.py:69)包装训练路径；[163](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-REPRO-CHECK/probe.py:163)按阶段比较 | 原配置在batch0的gradients首次不同；strict前10批记录一致 |
-| strict A/B | 更充分控制计算重复性后，日程效应多大？ | [experiment.py:23](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/experiment.py:23)继承旧manifest；[strict_train.py:115](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/strict_train.py:115)启用严格设置；[37](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/strict_train.py:37)检查差异；[67](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/strict_train.py:67)逐轮记录 | 正在运行；已通过5项本地与云端工具测试 |
+| strict A/B | 更充分控制计算重复性后，日程效应多大？ | [experiment.py:23](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/experiment.py:23)继承旧manifest；[strict_train.py:115](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/strict_train.py:115)启用严格设置；[37](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/strict_train.py:37)检查差异；[67](/Users/monkey/paper/MTKD_RL/MTKD_RL_CODE/MTKD-AVER-STRICT-AB/strict_train.py:67)逐轮记录 | 两组240轮完成，Best为78.44/78.19；前100轮精度差0，前100轮已记录状态核验通过 |
 
 普通A/B审计已核实25个快照文件哈希、启动配置和实际240轮日程；每组240×782=187680个batch记录。前100轮最大测试差6.39个百分点发生在人类第54轮。旧日志第三批才出现两位小数差异，不代表底层第三批才开始不同；后续探针定位到第一批梯度。
 
@@ -249,7 +250,7 @@ nl -ba MTKD-RL-paper-v2/train_loops.py | sed -n '284,346p'
 
 **11. 后续安排和汇报边界**
 
-先等严格A/B结果，并检查status中的`prefix_verified_epochs: 100`。若仍有差异，保留记录继续定位；若检查通过，可讨论这一个seed下两种日程的差别，仍不是多seed显著性结论。
+用户已提供status：`status: completed`、`prefix_verified_epochs: 100`，确认前100轮已记录状态及测试精度核验通过。这覆盖输入序列、轮前/轮后学生和适配器、优化器及已记录随机状态等，不代表保存了所有中间激活。现在可以讨论这一seed和严格设置下的日程差别：B比A的Best低0.25、Last低0.44个百分点；不能扩展为多seed显著性结论。两组均约78%，此次日程对照没有复现论文76.83%，不建议继续以追逐该数值为目的反复调整日程。
 
 确定一个固定协议后，优先在同一v2入口比较uniform与policy，保持学生初始化、教师、数据随机流、日程和严格运行设置一致。当前已完成的历史AVER不能自动替代这个同入口控制。若要归因post时序，再做匹配的pre/post完整对照；不要同时更改agent学习率、熵约束和reward。
 
